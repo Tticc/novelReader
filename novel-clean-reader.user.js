@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.4
+// @version      1.4.5
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -1082,6 +1082,7 @@
             </div>
             <h1 class="ncr-title" id="ncr-title"></h1>
             <div class="ncr-body" id="ncr-body"></div>
+            <div class="ncr-tail-spacer" id="ncr-tail-spacer"></div>
             <div class="ncr-inline-nav" id="ncr-inline-nav">
               <button type="button" class="ncr-inline-btn" data-action="prev">上一章</button>
               <button type="button" class="ncr-inline-btn" data-action="catalog">目录</button>
@@ -1762,6 +1763,9 @@
       shadowRoot.getElementById('ncr-title').textContent = chapter.chapterTitle;
       shadowRoot.getElementById('ncr-topbar-title').textContent =
         (chapter.bookTitle ? chapter.bookTitle + ' · ' : '') + chapter.chapterTitle;
+
+      const tailSpacer = shadowRoot.getElementById('ncr-tail-spacer');
+      if (tailSpacer) tailSpacer.style.height = '0px';
 
       const bodyEl = shadowRoot.getElementById('ncr-body');
       bodyEl.innerHTML = '';
@@ -2455,11 +2459,23 @@
           }
           return;
         }
+
+        // 若最后一页内容不足一屏，自动在正文与底部3按钮之间补齐空白高度，确保最后一行同样能滚到第一行且3个按钮留在屏幕底部
+        const tailSpacer = shadowRoot && shadowRoot.getElementById('ncr-tail-spacer');
+        const curScroll = win.scrollY || 0;
+        const maxScroll = Math.max(0, (doc.documentElement.scrollHeight || 0) - h);
+        const neededScroll = curScroll + delta;
+        if (tailSpacer && neededScroll > maxScroll) {
+          const curSpacerH = parseFloat(tailSpacer.style.height) || 0;
+          const shortfall = neededScroll - maxScroll;
+          tailSpacer.style.height = Math.ceil(curSpacerH + shortfall) + 'px';
+        }
+
         win.scrollBy({ top: delta, behavior: 'smooth' });
       } else {
         let firstLine = null;
         for (const r of lines) {
-          if (r.top >= visibleTop - 2 && r.bottom <= visibleBottom + 2) {
+          if (r.top >= Math.max(0, visibleTop - 5) && r.bottom <= visibleBottom + 2) {
             firstLine = r;
             break;
           }
@@ -2580,6 +2596,8 @@
             );
           }
           saveSettings(settings);
+          const sp = shadowRoot && shadowRoot.getElementById('ncr-tail-spacer');
+          if (sp) sp.style.height = '0px';
           syncThemeAndTypography();
           return;
         }
@@ -2588,6 +2606,8 @@
         if (fontBtn) {
           settings.fontFamily = fontBtn.dataset.font;
           saveSettings(settings);
+          const sp = shadowRoot && shadowRoot.getElementById('ncr-tail-spacer');
+          if (sp) sp.style.height = '0px';
           syncThemeAndTypography();
           return;
         }
@@ -2597,6 +2617,8 @@
           const key = toggleBtn.dataset.toggle;
           settings[key] = !settings[key];
           saveSettings(settings);
+          const sp = shadowRoot && shadowRoot.getElementById('ncr-tail-spacer');
+          if (sp) sp.style.height = '0px';
           syncThemeAndTypography();
           return;
         }

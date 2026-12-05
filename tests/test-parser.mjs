@@ -515,4 +515,77 @@ function parseHtml(html) {
   assert.equal(res.nextUrl, 'https://unknown-novel.example/book/9/11.html');
 }
 
-console.log('ALL 7 TEST SUITES PASSED!');
+// 8. 失败自动重试策略测试（默认 3s 间隔，最多重试 3 次）
+await (async () => {
+  assert.equal(NCRCore.RETRY_DELAY_MS, 3000);
+  assert.equal(NCRCore.RETRY_MAX, 3);
+
+  // 8a. 前 3 次失败，第 4 次（第 3 次重试）成功
+  let attempts = 0;
+  const retryLog = [];
+  const okVal = await NCRCore.runWithRetry(
+    async () => {
+      attempts += 1;
+      if (attempts < 4) throw new Error('TEMP_NET_ERR_' + attempts);
+      return 'OK_' + attempts;
+    },
+    {
+      delayMs: 10,
+      onRetry: (idx, max) => retryLog.push([idx, max]),
+    }
+  );
+  assert.equal(okVal, 'OK_4');
+  assert.equal(attempts, 4);
+  assert.deepEqual(retryLog, [[1, 3], [2, 3], [3, 3]]);
+
+  // 8b. 连续 4 次全部失败后抛出错误（不再继续第 5 次）
+  let failAttempts = 0;
+  await assert.rejects(
+    () =>
+      NCRCore.runWithRetry(
+        async () => {
+          failAttempts += 1;
+          throw new Error('ALWAYS_FAIL');
+        },
+        { delayMs: 10 }
+      ),
+    /ALWAYS_FAIL/
+  );
+  assert.equal(failAttempts, 4);
+
+  // 8c. validateResult 对瞬时拦截恢复有效，且支持中途 abort
+  let cfAttempts = 0;
+  const cfRecovered = await NCRCore.runWithRetry(
+    async () => {
+      cfAttempts += 1;
+      return cfAttempts < 2 ? { cfBlocked: true } : { cfBlocked: false, title: 'ok' };
+    },
+    {
+      delayMs: 10,
+      validateResult: (d) => Boolean(d && !d.cfBlocked),
+    }
+  );
+  assert.equal(cfRecovered.title, 'ok');
+  assert.equal(cfAttempts, 2);
+
+  let abortedAfterFirst = false;
+  let abortCalls = 0;
+  await assert.rejects(
+    () =>
+      NCRCore.runWithRetry(
+        async () => {
+          abortCalls += 1;
+          abortedAfterFirst = true;
+          throw new Error('RETRY_ME');
+        },
+        {
+          delayMs: 50,
+          shouldAbort: () => abortedAfterFirst,
+        }
+      ),
+    (err) => err && err.aborted === true
+  );
+  assert.equal(abortCalls, 1);
+})();
+
+console.log('ALL 8 TEST SUITES PASSED!');

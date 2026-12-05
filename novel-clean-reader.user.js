@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.6
+// @version      1.4.5
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -741,74 +741,6 @@
     };
   }
 
-  const RETRY_DELAY_MS = 3000;
-  const RETRY_MAX = 3;
-
-  /**
-   * 可中断的等待函数，用于重试间隔期间响应取消信号。
-   */
-  async function sleepWithAbort(ms, shouldAbort) {
-    const step = Math.min(250, Math.max(10, ms));
-    let elapsed = 0;
-    while (elapsed < ms) {
-      if (shouldAbort && shouldAbort()) return false;
-      const wait = Math.min(step, ms - elapsed);
-      await new Promise((r) => setTimeout(r, wait));
-      elapsed += wait;
-    }
-    return !(shouldAbort && shouldAbort());
-  }
-
-  /**
-   * 失败重试执行器：默认失败后每隔 3 秒重试 1 次，最多重试 3 次（共 4 次尝试）。
-   */
-  async function runWithRetry(fn, opts) {
-    const maxRetries =
-      opts && typeof opts.maxRetries === 'number' ? opts.maxRetries : RETRY_MAX;
-    const delayMs =
-      opts && typeof opts.delayMs === 'number' ? opts.delayMs : RETRY_DELAY_MS;
-    const shouldAbort = opts && opts.shouldAbort;
-    const isRetryable = (opts && opts.isRetryable) || (() => true);
-    let lastErr = null;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      if (shouldAbort && shouldAbort()) {
-        const abortErr = new Error('ABORTED');
-        abortErr.aborted = true;
-        throw abortErr;
-      }
-      try {
-        const result = await fn(attempt);
-        if (
-          opts &&
-          typeof opts.validateResult === 'function' &&
-          !opts.validateResult(result)
-        ) {
-          const invalidErr = new Error('INVALID_RESULT');
-          invalidErr.result = result;
-          throw invalidErr;
-        }
-        return result;
-      } catch (err) {
-        lastErr = err;
-        if (err && err.aborted) throw err;
-        if (attempt >= maxRetries || !isRetryable(err)) {
-          throw err;
-        }
-        if (opts && typeof opts.onRetry === 'function') {
-          opts.onRetry(attempt + 1, maxRetries, err);
-        }
-        const canContinue = await sleepWithAbort(delayMs, shouldAbort);
-        if (!canContinue) {
-          const abortErr = new Error('ABORTED');
-          abortErr.aborted = true;
-          throw abortErr;
-        }
-      }
-    }
-    throw lastErr;
-  }
-
   // =========================================================================
   // 4. 浏览器阅读器 UI 与交互控制器 (仅在浏览器环境运行)
   // =========================================================================
@@ -970,7 +902,6 @@
       bookKey: '',
       done: 0,
       total: 0,
-      statusNote: '',
     };
     let currentChapter = null;
     let isReaderActive = false;
@@ -1708,11 +1639,10 @@
       const totalSaved = curKey ? Number(bookCachedCountMap.get(curKey) || 0) : 0;
       if (pill) {
         if (isCrawlingThis) {
-          pill.textContent = crawlJob.statusNote
-            ? '囤章 +' + crawlJob.done + ' (' + crawlJob.statusNote + ')'
-            : '囤章 +' +
-              crawlJob.done +
-              (totalSaved > 0 ? ' (共' + totalSaved + ')' : '');
+          pill.textContent =
+            '囤章 +' +
+            crawlJob.done +
+            (totalSaved > 0 ? ' (共' + totalSaved + ')' : '');
         } else if (enabled) {
           pill.textContent =
             totalSaved > 0 ? '已囤 ' + totalSaved + ' 章' : '自动存: 开';
@@ -1897,10 +1827,7 @@
           if (!currentChapter || currentChapter.url !== chapter.url) return;
           let ok = syncedUrlsThisSession.has(chapter.url);
           if (!ok) {
-            ok = await silentSyncChapterToVps(chapter, {
-              isAuto: true,
-              shouldAbort: () => !currentChapter || currentChapter.url !== chapter.url,
-            });
+            ok = await silentSyncChapterToVps(chapter, { isAuto: true });
           }
           const policy = Number(settings.autoCacheAheadCount ?? -1);
           const maxAhead = policy < 0 ? 99999 : policy;
@@ -1947,9 +1874,6 @@
       });
       if (res.status === 403 || res.status === 503) {
         return { cfBlocked: true, url: targetUrl };
-      }
-      if (!res.ok) {
-        throw new Error('HTTP_' + res.status);
       }
       const buf = await res.arrayBuffer();
       const html = decodeHtmlBytes(
@@ -2160,22 +2084,16 @@
       if (!vpsBase) return false;
       const payload = buildSyncPayload(chapter, opts);
       try {
-        await runWithRetry(() => trySilentPost(vpsBase, payload), {
-          maxRetries: RETRY_MAX,
-          delayMs: RETRY_DELAY_MS,
-          shouldAbort: opts && opts.shouldAbort,
-          onRetry: opts && opts.onRetry,
-        });
+        await trySilentPost(vpsBase, payload);
         syncedUrlsThisSession.add(chapter.url);
         if (opts && opts.showSuccessToast !== false) {
           showToast(opts.isAuto ? '已自动同步到 VPS 书架' : '已同步到 VPS 书架');
         }
         return true;
-      } catch (err) {
-        if (err && err.aborted) return false;
+      } catch (_) {
         if (opts && opts.isAuto && !autoSyncHttpBlockedNotified) {
           autoSyncHttpBlockedNotified = true;
-          showToast('自动存重试 ' + RETRY_MAX + ' 次后仍失败，可点顶部「存书架」');
+          showToast('后台自动存被系统 HTTP 策略拦截，可点顶部「存书架」');
         }
         return false;
       }
@@ -2209,13 +2127,6 @@
 
       const myJobId = nextCrawlJobId++;
       const bookKey = getBookKey(startChapter);
-      const isJobAborted = () => crawlJob.id !== myJobId || crawlJob.abort;
-      const setJobStatusNote = (note) => {
-        if (crawlJob.id === myJobId && !crawlJob.abort) {
-          crawlJob.statusNote = note || '';
-          updateAutoSyncUI();
-        }
-      };
       crawlJob = {
         id: myJobId,
         active: true,
@@ -2223,7 +2134,6 @@
         bookKey,
         done: 0,
         total: maxChapters,
-        statusNote: '',
       };
       updateAutoSyncUI();
       if (!(opts && opts.silentStart)) {
@@ -2239,28 +2149,18 @@
         await silentSyncChapterToVps(startChapter, {
           cacheOnly: false,
           showSuccessToast: false,
-          shouldAbort: isJobAborted,
-          onRetry: (retryIdx) => setJobStatusNote('重试' + retryIdx + '/' + RETRY_MAX),
         });
-        setJobStatusNote('');
       }
 
       // 断点续囤 + 中间缺章自动修补：向 VPS 查询本书已缓存章节
       const cachedMap = new Map();
       const cachedRows = [];
       const vpsBase = getNormalizedVpsUrl();
-      if (vpsBase && !isJobAborted()) {
+      if (vpsBase) {
         try {
-          const info = await runWithRetry(
-            () => trySilentGet(vpsBase + '/api/book?key=' + encodeURIComponent(bookKey)),
-            {
-              maxRetries: RETRY_MAX,
-              delayMs: RETRY_DELAY_MS,
-              shouldAbort: isJobAborted,
-              onRetry: (retryIdx) => setJobStatusNote('查询重试' + retryIdx + '/' + RETRY_MAX),
-            }
+          const info = await trySilentGet(
+            vpsBase + '/api/book?key=' + encodeURIComponent(bookKey)
           );
-          setJobStatusNote('');
           if (info && Array.isArray(info.chapters)) {
             for (const ch of info.chapters) {
               if (ch && ch.chapter_url) {
@@ -2272,9 +2172,7 @@
             bookCachedCountMap.set(bookKey, cachedMap.size);
             updateAutoSyncUI();
           }
-        } catch (_) {
-          setJobStatusNote('');
-        }
+        } catch (_) {}
       }
 
       // 识别历史缺章或旧版本遗留的空 next_url 断链（如第8章、第10章无 next_url 导致第9章漏存）
@@ -2316,34 +2214,8 @@
             repairedInJob.add(cur);
           }
 
-          let data = null;
-          try {
-            data = await runWithRetry(() => fetchAndParseUrl(cur), {
-              maxRetries: RETRY_MAX,
-              delayMs: RETRY_DELAY_MS,
-              shouldAbort: isJobAborted,
-              validateResult: (d) => Boolean(d && !d.cfBlocked),
-              onRetry: (retryIdx) =>
-                setJobStatusNote('抓章重试' + retryIdx + '/' + RETRY_MAX),
-            });
-            setJobStatusNote('');
-          } catch (err) {
-            setJobStatusNote('');
-            if (err && err.aborted) break;
-            if (err && err.result && err.result.cfBlocked) {
-              data = err.result;
-            } else {
-              showToast(
-                '抓取中断（已重试 ' +
-                  RETRY_MAX +
-                  ' 次），已缓存 ' +
-                  crawlJob.done +
-                  ' 章'
-              );
-              return { syncFailed: true, lastNext: '' };
-            }
-          }
-          if (isJobAborted()) break;
+          const data = await fetchAndParseUrl(cur);
+          if (crawlJob.id !== myJobId || crawlJob.abort) break;
           if (!data || data.cfBlocked) {
             showToast(
               '已新缓存 ' + crawlJob.done + ' 章（遇到原站人机验证已暂停）'
@@ -2359,20 +2231,10 @@
           const ok = await silentSyncChapterToVps(data, {
             cacheOnly: true,
             showSuccessToast: false,
-            shouldAbort: isJobAborted,
-            onRetry: (retryIdx) =>
-              setJobStatusNote('同步重试' + retryIdx + '/' + RETRY_MAX),
           });
-          setJobStatusNote('');
-          if (isJobAborted()) break;
+          if (crawlJob.id !== myJobId || crawlJob.abort) break;
           if (!ok) {
-            showToast(
-              '同步中断（已重试 ' +
-                RETRY_MAX +
-                ' 次），已缓存 ' +
-                crawlJob.done +
-                ' 章'
-            );
+            showToast('同步中断，已缓存 ' + crawlJob.done + ' 章');
             return { syncFailed: true, lastNext: '' };
           }
           cachedMap.set(data.url, data.nextUrl || '');
@@ -2389,44 +2251,32 @@
             break;
           }
 
-          if (cur && steps < maxChapters && !isJobAborted()) {
-            await sleepWithAbort(
-              850 + Math.floor(Math.random() * 200),
-              isJobAborted
-            );
+          if (cur && steps < maxChapters && crawlJob.id === myJobId && !crawlJob.abort) {
+            await new Promise((r) => setTimeout(r, 850 + Math.floor(Math.random() * 200)));
           }
         }
         return { hitCf: false, syncFailed: false, lastNext: cur };
       }
 
       try {
-        let stopReason = '';
         // 1. 先修补所有历史空 next_url 断链并补抓其后漏掉的中间缺章（如第9章）
         for (const rUrl of repairTargets) {
-          if (steps >= maxChapters || isJobAborted()) break;
+          if (steps >= maxChapters || crawlJob.id !== myJobId || crawlJob.abort) break;
           if (repairedInJob.has(rUrl)) continue;
           const res = await crawlFromUrl(rUrl, true);
-          if (res.hitCf || res.syncFailed) {
-            stopReason = res.hitCf ? 'cf' : 'sync';
-            break;
-          }
+          if (res.hitCf || res.syncFailed) break;
         }
-        if (!stopReason) {
-          for (const gUrl of missingGapTargets) {
-            if (steps >= maxChapters || isJobAborted()) break;
-            if (cachedMap.has(gUrl)) continue;
-            const res = await crawlFromUrl(gUrl, true);
-            if (res.hitCf || res.syncFailed) {
-              stopReason = res.hitCf ? 'cf' : 'sync';
-              break;
-            }
-          }
+        for (const gUrl of missingGapTargets) {
+          if (steps >= maxChapters || crawlJob.id !== myJobId || crawlJob.abort) break;
+          if (cachedMap.has(gUrl)) continue;
+          const res = await crawlFromUrl(gUrl, true);
+          if (res.hitCf || res.syncFailed) break;
         }
 
         // 2. 从当前章节向后跳过已缓存区，继续囤完所有后续新章节
-        if (!stopReason && steps < maxChapters && !isJobAborted() && startChapter.nextUrl) {
+        if (steps < maxChapters && crawlJob.id === myJobId && !crawlJob.abort && startChapter.nextUrl) {
           const tailRes = await crawlFromUrl(startChapter.nextUrl, true);
-          if (!isJobAborted() && !tailRes.hitCf && !tailRes.syncFailed) {
+          if (crawlJob.id === myJobId && !crawlJob.abort && !tailRes.hitCf && !tailRes.syncFailed) {
             if (!tailRes.lastNext) {
               if (crawlJob.done > 0) {
                 showToast('全部章节已囤完（本次补存 ' + crawlJob.done + ' 章）');
@@ -2446,7 +2296,6 @@
         if (crawlJob.id === myJobId) {
           crawlJob.active = false;
           crawlJob.abort = false;
-          crawlJob.statusNote = '';
           updateAutoSyncUI();
         }
       }
@@ -2924,10 +2773,6 @@
     decodeHtmlBytes,
     extractBlocksFromContainer,
     extractChapterData,
-    RETRY_DELAY_MS,
-    RETRY_MAX,
-    sleepWithAbort,
-    runWithRetry,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

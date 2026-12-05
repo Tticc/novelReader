@@ -6,6 +6,7 @@
 
 import argparse
 import base64
+import gzip
 import html
 import json
 import os
@@ -379,6 +380,20 @@ class BookshelfStore:
                 (book_key,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_cached_chapter_links(self, book_key: str) -> list[list[str]]:
+        """只返回 [chapter_url, next_url]，用于脚本断点续囤快速比对。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT chapter_url, next_url
+                FROM cached_chapters
+                WHERE book_key = ?
+                ORDER BY seq ASC, cached_at ASC
+                """,
+                (book_key,),
+            ).fetchall()
+        return [[r["chapter_url"], r["next_url"] or ""] for r in rows]
 
     def list_cached_chapters_page(
         self,
@@ -1007,13 +1022,18 @@ def make_handler(store: BookshelfStore, script_path: str):
         timeout = 15
 
         def _send_bytes(self, status: int, data: bytes, content_type: str, extra_headers=None, head_only=False):
+            headers = dict(extra_headers or {})
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            if "gzip" in accept_enc and len(data) >= 512 and "Content-Encoding" not in headers:
+                data = gzip.compress(data, compresslevel=6)
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
+            for k, v in headers.items():
+                self.send_header(k, v)
             self.end_headers()
             if not head_only:
                 self.wfile.write(data)
@@ -1021,10 +1041,15 @@ def make_handler(store: BookshelfStore, script_path: str):
         def _send_html(self, status: int, body: str, head_only=False):
             self._send_bytes(status, body.encode("utf-8"), "text/html; charset=utf-8", head_only=head_only)
 
-        def _send_json(self, status: int, obj: dict, head_only=False):
+        def _send_json(self, status: int, obj: dict, head_only=False, compact=False):
+            text = (
+                json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                if compact
+                else json.dumps(obj, ensure_ascii=False)
+            )
             self._send_bytes(
                 status,
-                json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                text.encode("utf-8"),
                 "application/json; charset=utf-8",
                 extra_headers={"Access-Control-Allow-Origin": "*"},
                 head_only=head_only,
@@ -1134,7 +1159,17 @@ def make_handler(store: BookshelfStore, script_path: str):
 
             if parsed.path == "/api/book":
                 book_key = qs.get("key", [""])[0]
+                lite = qs.get("lite", [""])[0].lower() in ("1", "true", "yes")
                 book = store.get_book(book_key)
+                if lite:
+                    links = store.list_cached_chapter_links(book_key) if book else []
+                    self._send_json(
+                        200,
+                        {"ok": True, "exists": bool(book), "count": len(links), "links": links},
+                        head_only=head_only,
+                        compact=True,
+                    )
+                    return
                 if not book:
                     self._send_json(404, {"ok": False, "error": "not found"}, head_only=head_only)
                     return

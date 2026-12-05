@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.5
+// @version      1.4.7
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -2030,7 +2030,7 @@
             url,
             headers: payload ? { 'Content-Type': 'application/json' } : {},
             data: payload ? JSON.stringify(payload) : undefined,
-            timeout: 7000,
+            timeout: 20000,
             onload(res) {
               if (res && res.status >= 200 && res.status < 300) {
                 try {
@@ -2152,27 +2152,53 @@
         });
       }
 
-      // 断点续囤 + 中间缺章自动修补：向 VPS 查询本书已缓存章节
+      // 断点续囤 + 中间缺章自动修补：向 VPS 查询本书已缓存章节（使用轻量 lite 接口，失败直接中止以防误从头覆写）
       const cachedMap = new Map();
       const cachedRows = [];
       const vpsBase = getNormalizedVpsUrl();
-      if (vpsBase) {
-        try {
-          const info = await trySilentGet(
-            vpsBase + '/api/book?key=' + encodeURIComponent(bookKey)
-          );
-          if (info && Array.isArray(info.chapters)) {
-            for (const ch of info.chapters) {
-              if (ch && ch.chapter_url) {
-                cachedMap.set(ch.chapter_url, ch.next_url || '');
-                cachedRows.push(ch);
-                syncedUrlsThisSession.add(ch.chapter_url);
-              }
-            }
-            bookCachedCountMap.set(bookKey, cachedMap.size);
-            updateAutoSyncUI();
+      if (!vpsBase) {
+        if (crawlJob.id === myJobId) {
+          crawlJob.active = false;
+          crawlJob.abort = false;
+          updateAutoSyncUI();
+        }
+        showToast('请先在设置中填写 VPS 书架地址');
+        return;
+      }
+      try {
+        const info = await trySilentGet(
+          vpsBase + '/api/book?key=' + encodeURIComponent(bookKey) + '&lite=1'
+        );
+        const pairs =
+          info && info.ok === true
+            ? Array.isArray(info.links)
+              ? info.links
+              : Array.isArray(info.chapters)
+                ? info.chapters.map((ch) => [ch && ch.chapter_url, (ch && ch.next_url) || ''])
+                : null
+            : null;
+        if (!pairs) {
+          throw new Error('INVALID_BOOK_LIST');
+        }
+        for (const pair of pairs) {
+          const u = Array.isArray(pair) ? pair[0] : '';
+          const n = Array.isArray(pair) ? pair[1] || '' : '';
+          if (u) {
+            cachedMap.set(u, n);
+            cachedRows.push({ chapter_url: u, next_url: n });
+            syncedUrlsThisSession.add(u);
           }
-        } catch (_) {}
+        }
+        bookCachedCountMap.set(bookKey, cachedMap.size);
+        updateAutoSyncUI();
+      } catch (_) {
+        if (crawlJob.id === myJobId) {
+          crawlJob.active = false;
+          crawlJob.abort = false;
+          updateAutoSyncUI();
+        }
+        showToast('无法读取书架已存列表，已取消本次囤章');
+        return;
       }
 
       // 识别历史缺章或旧版本遗留的空 next_url 断链（如第8章、第10章无 next_url 导致第9章漏存）

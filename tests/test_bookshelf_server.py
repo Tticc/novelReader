@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import os
 import tempfile
@@ -264,6 +265,47 @@ class BookshelfServerTest(unittest.TestCase):
             [c["chapter_title"] for c in ordered],
             ["第1章 序幕", "第2章 启程", "第8章 开始", "第9章 继续"],
         )
+
+    def test_api_book_lite_and_gzip(self):
+        missing_key = "https://www.69shuba.com/book/not_exists/"
+        lite_missing = self._url("/api/book?" + urllib.parse.urlencode({"key": missing_key, "lite": "1"}))
+        with urllib.request.urlopen(lite_missing) as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data, {"ok": True, "exists": False, "count": 0, "links": []})
+
+        cat = "https://www.69shuba.com/book/777/"
+        for i in range(1, 26):
+            self.store.upsert_progress(
+                book_title="轻量接口测试",
+                chapter_title=f"第{i}章",
+                chapter_url=f"https://www.69shuba.com/txt/777/{i}",
+                catalog_url=cat,
+                site_name="69书吧",
+                content_text=f"正文 {i}",
+                prev_url=f"https://www.69shuba.com/txt/777/{i-1}" if i > 1 else "",
+                next_url=f"https://www.69shuba.com/txt/777/{i+1}" if i < 25 else "",
+                cache_only=(i > 1),
+            )
+
+        lite_url = self._url("/api/book?" + urllib.parse.urlencode({"key": cat, "lite": "1"}))
+        req = urllib.request.Request(lite_url, headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+            raw = gzip.decompress(resp.read()).decode("utf-8")
+            payload = json.loads(raw)
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["exists"])
+            self.assertEqual(payload["count"], 25)
+            self.assertEqual(len(payload["links"]), 25)
+            self.assertEqual(
+                payload["links"][0],
+                ["https://www.69shuba.com/txt/777/1", "https://www.69shuba.com/txt/777/2"],
+            )
+            self.assertEqual(
+                payload["links"][-1],
+                ["https://www.69shuba.com/txt/777/25", ""],
+            )
 
 
 if __name__ == "__main__":

@@ -150,6 +150,9 @@ class BookshelfStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_cached_book_seq ON cached_chapters(book_key, seq ASC, cached_at ASC)"
             )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_cached_book_next ON cached_chapters(book_key, next_url)"
+            )
             book_keys = [
                 r[0]
                 for r in self._conn.execute(
@@ -337,6 +340,29 @@ class BookshelfStore:
             self._conn.commit()
         return {"ok": True, "book_key": key, "updated_at": now}
 
+    def _is_book_complete_locked(self, book_key: str) -> int:
+        """判断本书是否已连续囤至末章（仅有 1 个终点 next_url='' 且无任何缺失的 next_url）。"""
+        row = self._conn.execute(
+            """
+            SELECT
+              (SELECT COUNT(*) FROM cached_chapters c WHERE c.book_key = ?) AS total_cnt,
+              (SELECT COUNT(*) FROM cached_chapters c WHERE c.book_key = ? AND c.next_url = '') AS tail_cnt,
+              EXISTS(
+                SELECT 1 FROM cached_chapters c
+                WHERE c.book_key = ? AND c.next_url != ''
+                  AND NOT EXISTS(
+                    SELECT 1 FROM cached_chapters c2
+                    WHERE c2.book_key = ? AND c2.chapter_url = c.next_url
+                  )
+              ) AS has_gap
+            """,
+            (book_key, book_key, book_key, book_key),
+        ).fetchone()
+        if not row:
+            return 0
+        ok = int(row["total_cnt"] or 0) > 0 and int(row["tail_cnt"] or 0) == 1 and not row["has_gap"]
+        return 1 if ok else 0
+
     def list_books(self, query: str = "") -> list[dict]:
         q = (query or "").strip()
         with self._lock:
@@ -358,14 +384,27 @@ class BookshelfStore:
                 rows = self._conn.execute(
                     base_sql + " ORDER BY b.pinned DESC, b.updated_at DESC"
                 ).fetchall()
-        return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_complete"] = (
+                    self._is_book_complete_locked(d["book_key"])
+                    if int(d.get("cache_count") or 0) > 0
+                    else 0
+                )
+                out.append(d)
+        return out
 
     def get_book(self, book_key: str) -> dict | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM books WHERE book_key = ?", (book_key,)
             ).fetchone()
-        return dict(row) if row else None
+            if not row:
+                return None
+            d = dict(row)
+            d["is_complete"] = self._is_book_complete_locked(book_key)
+        return d
 
     def list_cached_chapters(self, book_key: str, desc: bool = False) -> list[dict]:
         order = "DESC" if desc else "ASC"
@@ -954,6 +993,11 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
             if cache_count > 0
             else ""
         )
+        complete_badge = (
+            '<span class="badge complete">✓ 已囤完</span>'
+            if cache_count > 0 and b.get("is_complete")
+            else ""
+        )
 
         cat_btn = ""
         if b.get("catalog_url"):
@@ -980,7 +1024,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
               <div class="card-top">
                 <div class="title-wrap">
                   <h2>{esc(b["book_title"])}</h2>
-                  <div class="badges">{pin_badge}{site_badge}{cache_badge}<span class="time">{esc(format_relative_time(b["updated_at"]))}</span></div>
+                  <div class="badges">{pin_badge}{site_badge}{cache_badge}{complete_badge}<span class="time">{esc(format_relative_time(b["updated_at"]))}</span></div>
                 </div>
                 <div class="mini-actions">
                   <form method="POST" action="/pin" class="inline-form">
@@ -1034,8 +1078,10 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
   .badge {{ background: var(--btn); padding: 2px 7px; border-radius: 6px; }}
   .badge.pin {{ background: var(--accent); color: #fff; }}
   .badge.cache {{ background: rgba(34, 139, 82, 0.14); color: #1b6b3a; }}
+  .badge.complete {{ background: rgba(217, 119, 6, 0.16); color: #b45309; font-weight: 600; }}
   @media (prefers-color-scheme: dark) {{
     .badge.cache {{ background: rgba(66, 185, 131, 0.18); color: #6ee7b7; }}
+    .badge.complete {{ background: rgba(251, 191, 36, 0.20); color: #fcd34d; }}
   }}
   .chapter-name {{ margin: 10px 0 12px; font-size: 14px; color: var(--muted); word-break: break-all; }}
   .card-actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
@@ -1214,6 +1260,10 @@ def render_book_toc_html(
   .toc-title {{ font-size: 15px; font-weight: 600; margin-bottom: 3px; word-break: break-word; }}
   .toc-meta {{ font-size: 12px; color: var(--muted); }}
   .cur-badge {{ display: inline-block; font-size: 11px; background: var(--accent); color: #fff; padding: 1px 6px; border-radius: 5px; margin-left: 6px; vertical-align: middle; }}
+  .complete-badge {{ display: inline-block; font-size: 12px; background: rgba(217, 119, 6, 0.16); color: #b45309; padding: 2px 8px; border-radius: 6px; margin-left: 8px; vertical-align: middle; font-weight: 600; }}
+  @media (prefers-color-scheme: dark) {{
+    .complete-badge {{ background: rgba(251, 191, 36, 0.20); color: #fcd34d; }}
+  }}
   .inline-form {{ margin: 0; }}
   .del-btn {{ border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 8px; padding: 5px 9px; font-size: 12px; cursor: pointer; }}
   .empty {{ padding: 28px; text-align: center; color: var(--muted); font-size: 14px; }}
@@ -1229,7 +1279,7 @@ def render_book_toc_html(
       </div>
     </div>
     <section class="head-card">
-      <h1>{esc(book["book_title"])}</h1>
+      <h1>{esc(book["book_title"])}{' <span class="complete-badge">✓ 已囤完</span>' if total_all > 0 and book.get("is_complete") else ""}</h1>
       <div class="sub">{esc(book.get("site_name") or "")} · 共已离线 {total_all} 章{f"（筛选命中 {total} 章）" if query else ""} · 每页 {page_size} 章</div>
       <div class="head-actions">
         {read_btn}

@@ -508,6 +508,62 @@ class BookshelfServerTest(unittest.TestCase):
             urllib.request.urlopen(self._url("/read?key=not_exist"))
         self.assertEqual(ctx.exception.code, 404)
 
+    def test_book_complete_badge(self):
+        cat = "https://www.69shuba.com/book/888/"
+        # 1. 前 3 章尚未到终点（第 3 章仍有 next_url=4）-> 未囤完
+        for i in range(1, 4):
+            self.store.upsert_progress(
+                book_title="完本标记测试",
+                chapter_title=f"第{i}章",
+                chapter_url=f"https://www.69shuba.com/txt/888/{i}",
+                catalog_url=cat,
+                site_name="69书吧",
+                content_text=f"正文 {i}",
+                prev_url=f"https://www.69shuba.com/txt/888/{i-1}" if i > 1 else "",
+                next_url=f"https://www.69shuba.com/txt/888/{i+1}",
+                cache_only=(i > 1),
+            )
+        books = self.store.list_books()
+        self.assertEqual(books[0]["is_complete"], 0)
+        with urllib.request.urlopen(self._url("/")) as resp:
+            home_html = resp.read().decode("utf-8")
+            self.assertIn("已离线 3 章", home_html)
+            self.assertNotIn("✓ 已囤完", home_html)
+
+        # 2. 存入第 4 章且 next_url 为空 -> 已囤完
+        self.store.upsert_progress(
+            book_title="完本标记测试",
+            chapter_title="第4章 大结局",
+            chapter_url="https://www.69shuba.com/txt/888/4",
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="正文 4 大结局",
+            prev_url="https://www.69shuba.com/txt/888/3",
+            next_url="",
+            cache_only=True,
+        )
+        with urllib.request.urlopen(self._url("/api/books")) as resp:
+            api_books = json.loads(resp.read().decode("utf-8"))["books"]
+            self.assertEqual(api_books[0]["is_complete"], 1)
+        with urllib.request.urlopen(self._url("/")) as resp:
+            self.assertIn("✓ 已囤完", resp.read().decode("utf-8"))
+        with urllib.request.urlopen(self._url("/book?" + urllib.parse.urlencode({"key": cat}))) as resp:
+            self.assertIn("✓ 已囤完", resp.read().decode("utf-8"))
+
+        # 3. 若之后连载更新出现第 5 章链接（第 4 章 next_url 变为 5）-> 自动恢复为未囤完
+        self.store.upsert_progress(
+            book_title="完本标记测试",
+            chapter_title="第4章 大结局",
+            chapter_url="https://www.69shuba.com/txt/888/4",
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="正文 4 大结局",
+            prev_url="https://www.69shuba.com/txt/888/3",
+            next_url="https://www.69shuba.com/txt/888/5",
+            cache_only=True,
+        )
+        self.assertEqual(self.store.list_books()[0]["is_complete"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

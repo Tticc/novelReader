@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.9
+// @version      1.4.10
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -2854,13 +2854,13 @@
         const h = win.innerHeight || 800;
         const yRatio = e.clientY / h;
 
-        // 纵向点按热区：上 30% 上翻页 / 中 25%（30%~55%）唤起菜单 / 下 45%（>55%）下翻页
-        if (!settings.tapToPage || (yRatio >= 0.30 && yRatio <= 0.55)) {
+        // 纵向点按热区：上 30% 上翻页 / 中 20%（30%~50%）唤起菜单 / 下 50%（>50%）下翻页
+        if (!settings.tapToPage || (yRatio >= 0.30 && yRatio <= 0.50)) {
           setBarsVisible(!barsVisible);
           return;
         }
 
-        if (yRatio > 0.55) {
+        if (yRatio > 0.50) {
           if (barsVisible) {
             setBarsVisible(false);
             return;

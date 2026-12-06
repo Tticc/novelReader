@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.15
+// @version      1.4.16
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -234,6 +234,16 @@
         '.chapter',
         '.ad',
         '.ads',
+        '.notetext',
+        'a.floatpage',
+        'tt',
+        'bdo',
+        'figure',
+        'code',
+        'abbr',
+        'samp',
+        'kbd',
+        'var',
         'script',
         'style',
         'ins',
@@ -247,7 +257,10 @@
         next: ['.page a', '#page a', 'a'],
       },
       nonChapterAdSelectors: ['.ad', '.ads', 'ins.adsbygoogle', '.adsbygoogle', '.google-auto-placed', 'iframe'],
-      noisePatterns: [/99csw|九九藏书/i],
+      noisePatterns: [
+        /^\s*(?:https?:\/\/)?(?:www\.|m\.)?(?:99csw|99lib)[^\n]{0,40}$/i,
+        /^\s*[九9][*•.\s]*[九9][*•.\s]*藏[*•.\s]*书[^\n]{0,30}$/,
+      ],
       preserveImages: false,
       // 99csw 通过页面内嵌脚本对 meta[name="client"] 执行 DOM 重排，
       // 后台 fetch 无法安全执行原站混淆重排脚本，因此翻页直接触发原生导航保证段落绝对正序。
@@ -419,7 +432,7 @@
     for (const pat of GLOBAL_NOISE_PATTERNS) {
       if (pat.test(text)) return true;
     }
-    if (Array.isArray(extraPatterns)) {
+    if (Array.isArray(extraPatterns) && text.length <= 80) {
       for (const pat of extraPatterns) {
         if (pat.test(text)) return true;
       }
@@ -790,18 +803,31 @@
       ? findFirstAttrOrText(doc, activeProfile.titleSelectors)
       : findFirstAttrOrText(doc, ['h1', '.headline', '.bookname h1', 'h2']);
 
-    if (!chapterTitle) {
-      chapterTitle = normalizeText((doc.title || '').split(/[-_|_]/)[0]);
-    }
-
     const isBadBookTitle = (cand) => {
       const t = String(cand || '').replace(/^《|》$/g, '').trim();
       if (!t) return true;
       if (activeProfile && activeProfile.name && t === activeProfile.name) return true;
-      return /^(首页|主页|返回首页|目录|章节目录|九九藏书|九九藏书网|笔趣阁|69书吧|全本小说网|枫之羁绊)$/.test(
+      return /^(首页|主页|返回首页|目录|章节目录|返回目录|书页|书架|加入书架|书签|简介|上一页|下一页|上一章|下一章|上一篇|下一篇|手机版|九九藏书|九九藏书网|笔趣阁|69书吧|全本小说网|枫之羁绊)$/.test(
         t
       );
     };
+
+    if (!chapterTitle) {
+      const titleParts = normalizeText(doc.title || '')
+        .split(/[-_|_]/)
+        .map((s) => s.replace(/^《|》$/g, '').trim())
+        .filter((s) => s && !isBadBookTitle(s));
+      // m.99csw.com 页面标题格式常为「书名_章节名_作者_九九藏书网_手机版」，第 2 段才是章节名
+      if (
+        activeProfile &&
+        activeProfile.id === '99csw' &&
+        titleParts.length >= 3
+      ) {
+        chapterTitle = titleParts[1];
+      } else {
+        chapterTitle = titleParts[0] || '';
+      }
+    }
 
     let bookTitle = '';
     if (activeProfile && Array.isArray(activeProfile.bookTitleSelectors)) {

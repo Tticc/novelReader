@@ -152,7 +152,7 @@ function matchSimpleSelector(el, part) {
   }
 
   for (const expr of attrChecks) {
-    const m = /^([a-zA-Z0-9_-]+)\s*(\*=|\^=|=)?\s*(?:"([^"]*)"|'([^']*)'|([^\s]*))?$/.exec(
+    const m = /^([a-zA-Z0-9_-]+)\s*(\*=|\^=|\$=|=)?\s*(?:"([^"]*)"|'([^']*)'|([^\s]*))?$/.exec(
       expr
     );
     if (!m) return false;
@@ -164,6 +164,7 @@ function matchSimpleSelector(el, part) {
     if (op === '=' && actual !== expected) return false;
     if (op === '*=' && !actual.includes(expected)) return false;
     if (op === '^=' && !actual.startsWith(expected)) return false;
+    if (op === '$=' && !actual.endsWith(expected)) return false;
   }
 
   if (pseudo && el.parentNode) {
@@ -785,4 +786,44 @@ await (async () => {
   );
 }
 
-console.log('ALL 11 TEST SUITES PASSED!');
+// 12. 99藏书网单段长章末尾内联反爬水印（tt/bdo/figure/code/abbr）不得误删正文，且 m.99csw 标题正确拆分
+{
+  const real399274Html = `
+  <!DOCTYPE html><html><head>
+    <meta name="client" content="MA==">
+    <title>南明史_第六章 清廷统治者推行的民族征服和民族压迫政策 第二节 清兵的滥杀无辜百姓_顾诚_九九藏书网_手机版</title>
+  </head>
+  <body>
+    <div id="content">
+      <div>清廷统治者从努尔哈赤、皇太极到多尔衮，都以凶悍残忍著称于史册。只是因为这种疯狂的屠杀政策不仅没有吓倒汉族人民，反而激起更加顽强的抵抗，清廷在屡遭覆师失将之后，才被迫在政策上作出部分调整。<tt>九*九*藏*书*网</tt><bdo>99lib•net</bdo><figure>藏书网</figure><code>ｗｗｗ.99lib•nｅｔ</code><abbr>九九藏书</abbr></div>
+    </div>
+    <div class="page">
+      <a href="/book/11078/399273.html">上一页</a>
+      <a href="/book/11078/index.html">南明史</a>
+      <a href="/book/11078/399275.html">下一页</a>
+    </div>
+  </body></html>`;
+  const doc = parseHtml(real399274Html);
+  const p = NCRCore.matchSiteProfile('https://m.99csw.com/book/11078/399274.html');
+  const res = NCRCore.extractChapterData(
+    doc,
+    'https://m.99csw.com/book/11078/399274.html',
+    p,
+    true,
+    { allowDeScramble99csw: true }
+  );
+  assert.ok(res);
+  assert.equal(res.bookTitle, '南明史');
+  assert.equal(
+    res.chapterTitle,
+    '第六章 清廷统治者推行的民族征服和民族压迫政策 第二节 清兵的滥杀无辜百姓'
+  );
+  assert.equal(res.disableSpaSwap, false);
+  assert.equal(res.blocks.length, 1);
+  assert.ok(res.blocks[0].text.startsWith('清廷统治者从努尔哈赤、皇太极到多尔衮'));
+  assert.ok(res.blocks[0].text.endsWith('才被迫在政策上作出部分调整。'));
+  assert.ok(!res.blocks[0].text.includes('99lib'));
+  assert.ok(!res.blocks[0].text.includes('九九藏书'));
+}
+
+console.log('ALL 12 TEST SUITES PASSED!');

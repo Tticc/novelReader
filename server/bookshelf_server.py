@@ -9,6 +9,7 @@ import base64
 import gzip
 import html
 import json
+import math
 import os
 import re
 import sqlite3
@@ -685,94 +686,111 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 
 def generate_app_icon_png(size: int) -> bytes:
-    """使用纯 Python 标准库生成暖羊皮纸精装书风格的 PNG 应用图标。"""
+    """使用纯 Python 标准库生成抗锯齿「晴空开卷」极简浅蓝 PNG 应用图标。"""
     s = max(64, min(512, int(size)))
-    bg = (0xF6, 0xF1, 0xE7)
-    shadow = (0xE0, 0xD6, 0xC4)
-    cover = (0x9A, 0x5B, 0x13)
-    spine = (0x78, 0x43, 0x0B)
-    page = (0xFF, 0xFD, 0xF8)
-    page_edge = (0xE6, 0xDB, 0xC8)
-    ribbon = (0xD9, 0x6B, 0x27)
-    line_col = (0xF6, 0xEB, 0xD8)
+    inv_s = 180.0 / s
+    denom = max(1.0, 2.0 * (s - 1))
 
-    # 书本主体边界（按比例缩放）
-    bx0 = int(s * 0.21)
-    bx1 = int(s * 0.79)
-    by0 = int(s * 0.16)
-    by1 = int(s * 0.84)
-    rad = max(4, int(s * 0.065))
-    spine_x1 = bx0 + max(6, int(s * 0.10))
-    page_x0 = bx1 - max(6, int(s * 0.06))
-    page_y0 = by0 + max(4, int(s * 0.035))
-    page_y1 = by1 - max(4, int(s * 0.035))
-    sh_dx = max(2, int(s * 0.025))
-    sh_dy = max(3, int(s * 0.03))
+    # 晴空浅蓝对角柔和渐变 #EAF4FF -> #CCE2FF
+    bg0 = (0xEA, 0xF4, 0xFF)
+    bg1 = (0xCC, 0xE2, 0xFF)
 
-    # 书签丝带边界（顶部伸出一点）
-    rib_x0 = int(s * 0.60)
-    rib_x1 = int(s * 0.69)
-    rib_y0 = by0 - max(3, int(s * 0.02))
-    rib_y1 = int(s * 0.41)
-    rib_notch = max(3, int(s * 0.04))
+    def page_curve(t: float) -> tuple[float, float]:
+        # t=0 为书页外侧，t=1 为书脊中缝，模拟平滑拱起并向中缝收敛的展开双页
+        arch = -4.6 * math.sin(math.pi * t) + 3.8 * (t ** 1.55)
+        y_top = 56.5 + arch
+        y_bot = y_top + 70.5
+        return y_top, y_bot
 
-    # 封面标题与排版横线
-    lx0 = spine_x1 + max(6, int(s * 0.07))
-    lx1_long = page_x0 - max(6, int(s * 0.07))
-    lx1_short = lx0 + int((lx1_long - lx0) * 0.65)
-    lh = max(3, int(s * 0.032))
-    lines = [
-        (int(s * 0.34), lx0, lx1_long, lh + max(1, lh // 2)),
-        (int(s * 0.45), lx0, lx1_long, lh),
-        (int(s * 0.54), lx0, lx1_short, lh),
-        (int(s * 0.63), lx0, lx1_long, lh),
-    ]
-
-    def in_rounded_rect(x: int, y: int, x0: int, y0: int, x1: int, y1: int, r: int) -> bool:
-        if x < x0 or x >= x1 or y < y0 or y >= y1:
+    def in_page(u: float, v: float, u0: float, u1: float, flip: bool) -> bool:
+        if u < u0 or u > u1:
             return False
-        cx = x0 + r if x < x0 + r else (x1 - 1 - r if x > x1 - 1 - r else x)
-        cy = y0 + r if y < y0 + r else (y1 - 1 - r if y > y1 - 1 - r else y)
-        dx = x - cx
-        dy = y - cy
-        return (dx * dx + dy * dy) <= r * r
+        t = (u1 - u) / (u1 - u0) if flip else (u - u0) / (u1 - u0)
+        y_top, y_bot = page_curve(t)
+        if v < y_top or v > y_bot:
+            return False
+        # 外侧圆角 r_out=6.0，书脊侧微圆角 r_in=2.2
+        r_out = 6.0
+        r_in = 2.2
+        dist_out = (u1 - u) if flip else (u - u0)
+        dist_in = (u - u0) if flip else (u1 - u)
+        if dist_out < r_out:
+            if v < y_top + r_out:
+                dx = r_out - dist_out
+                dy = (y_top + r_out) - v
+                if dx * dx + dy * dy > r_out * r_out:
+                    return False
+            elif v > y_bot - r_out:
+                dx = r_out - dist_out
+                dy = v - (y_bot - r_out)
+                if dx * dx + dy * dy > r_out * r_out:
+                    return False
+        if dist_in < r_in:
+            if v < y_top + r_in:
+                dx = r_in - dist_in
+                dy = (y_top + r_in) - v
+                if dx * dx + dy * dy > r_in * r_in:
+                    return False
+            elif v > y_bot - r_in:
+                dx = r_in - dist_in
+                dy = v - (y_bot - r_in)
+                if dx * dx + dy * dy > r_in * r_in:
+                    return False
+        return True
 
+    # 预计算 4x4 超采样偏移（相对单像素中心，16 子采样点保证弧线丝滑无锯齿）
+    sub_offsets = (0.125, 0.375, 0.625, 0.875)
     raw = bytearray()
-    bg_row = bytes(bg) * s
-    rib_mid = (rib_x0 + rib_x1) // 2
 
     for y in range(s):
         raw.append(0)  # PNG filter type 0 (None)
-        if y < rib_y0 - 1 or y > by1 + sh_dy + 1:
-            raw.extend(bg_row)
-            continue
-        row = bytearray(bg_row)
-        for x in range(max(0, bx0 - 2), min(s, bx1 + sh_dx + 2)):
-            px = None
-            if in_rounded_rect(x, y, bx0 + sh_dx, by0 + sh_dy, bx1 + sh_dx, by1 + sh_dy, rad):
-                px = shadow
-            if in_rounded_rect(x, y, bx0, by0, bx1, by1, rad):
-                if x < spine_x1:
-                    px = spine
-                elif x >= page_x0 and page_y0 <= y < page_y1:
-                    px = page_edge if x == page_x0 else page
-                else:
-                    px = cover
-                    for ly, lx_start, lx_end, l_thick in lines:
-                        if ly <= y < ly + l_thick and lx_start <= x < lx_end:
-                            px = line_col
-                            break
-            # 顶部书签丝带（底端带 V 型缺口）
-            if rib_x0 <= x < rib_x1 and rib_y0 <= y < rib_y1:
-                dist_mid = abs(x - rib_mid)
-                max_y = rib_y1 - max(0, rib_notch - int(dist_mid * rib_notch / max(1, (rib_x1 - rib_x0) // 2)))
-                if y < max_y:
-                    px = ribbon
-            if px is not None:
-                off = x * 3
-                row[off] = px[0]
-                row[off + 1] = px[1]
-                row[off + 2] = px[2]
+        v_min = y * inv_s
+        v_max = (y + 1) * inv_s
+        in_v_band = v_max >= 48.0 and v_min <= 139.0
+        row = bytearray(s * 3)
+
+        for x in range(s):
+            g = (x + y) / denom
+            br = bg0[0] + (bg1[0] - bg0[0]) * g
+            bg_c = bg0[1] + (bg1[1] - bg0[1]) * g
+            bb = bg0[2] + (bg1[2] - bg0[2]) * g
+
+            u_min = x * inv_s
+            u_max = (x + 1) * inv_s
+
+            if in_v_band and u_max >= 28.0 and u_min <= 152.0:
+                left_hits = 0
+                right_hits = 0
+                sh_hits = 0
+                for oy in sub_offsets:
+                    vv = (y + oy) * inv_s
+                    vv_sh = vv - 3.2
+                    for ox in sub_offsets:
+                        uu = (x + ox) * inv_s
+                        if in_page(uu, vv, 31.0, 87.0, False):
+                            left_hits += 1
+                        elif in_page(uu, vv, 93.0, 149.0, True):
+                            right_hits += 1
+                        elif in_page(uu, vv_sh, 31.0, 87.0, False) or in_page(uu, vv_sh, 93.0, 149.0, True):
+                            sh_hits += 1
+
+                if sh_hits:
+                    sa = (sh_hits / 16.0) * 0.13
+                    br = br * (1.0 - sa) + 125.0 * sa
+                    bg_c = bg_c * (1.0 - sa) + 168.0 * sa
+                    bb = bb * (1.0 - sa) + 224.0 * sa
+
+                # 左页纯白 (1.0)，右页轻微透蓝柔白 (0.87)
+                alpha = (left_hits + right_hits * 0.87) / 16.0
+                if alpha > 0.0:
+                    br = br * (1.0 - alpha) + 255.0 * alpha
+                    bg_c = bg_c * (1.0 - alpha) + 255.0 * alpha
+                    bb = bb * (1.0 - alpha) + 255.0 * alpha
+
+            off = x * 3
+            row[off] = int(br + 0.5)
+            row[off + 1] = int(bg_c + 0.5)
+            row[off + 2] = int(bb + 0.5)
         raw.extend(row)
 
     ihdr = struct.pack("!IIBBBBB", s, s, 8, 2, 0, 0, 0)  # 8-bit RGB
@@ -808,13 +826,13 @@ def build_manifest_dict() -> dict:
         "theme_color": "#f6f1e7",
         "icons": [
             {
-                "src": "/icon-192.png",
+                "src": "/icon-192.png?v=2",
                 "sizes": "192x192",
                 "type": "image/png",
                 "purpose": "any maskable",
             },
             {
-                "src": "/icon-512.png",
+                "src": "/icon-512.png?v=2",
                 "sizes": "512x512",
                 "type": "image/png",
                 "purpose": "any maskable",
@@ -830,8 +848,8 @@ PWA_META_COMMON = """<meta charset="utf-8">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="小说书架">
 <link rel="manifest" href="/manifest.json">
-<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">"""
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=2">"""
 
 PWA_THEME_COLOR_AUTO = """<meta name="theme-color" content="#f6f1e7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f0f11" media="(prefers-color-scheme: dark)">"""

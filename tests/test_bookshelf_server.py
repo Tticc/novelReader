@@ -568,6 +568,31 @@ class BookshelfServerTest(unittest.TestCase):
         )
         self.assertEqual(self.store.list_books()[0]["is_complete"], 0)
 
+    def test_bookshelf_wan_words_display(self):
+        self.assertEqual(bs.format_wan_words(0), "0.0 万字")
+        self.assertEqual(bs.format_wan_words(499), "0.0 万字")
+        self.assertEqual(bs.format_wan_words(500), "0.1 万字")
+        self.assertEqual(bs.format_wan_words(1500), "0.2 万字")
+        self.assertEqual(bs.format_wan_words(12345), "1.2 万字")
+        self.assertEqual(bs.format_wan_words(5342532), "534.3 万字")
+
+        cat = "https://www.69shuba.com/book/901/"
+        self.store.upsert_progress(
+            book_title="字数展示测试",
+            chapter_title="第1章",
+            chapter_url="https://www.69shuba.com/txt/901/1",
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="测" * 12500,
+        )
+        with urllib.request.urlopen(self._url("/api/books")) as resp:
+            api_books = json.loads(resp.read().decode("utf-8"))["books"]
+            self.assertEqual(api_books[0]["total_chars"], 12500)
+        with urllib.request.urlopen(self._url("/")) as resp:
+            self.assertIn("1.3 万字", resp.read().decode("utf-8"))
+        with urllib.request.urlopen(self._url("/book?" + urllib.parse.urlencode({"key": cat}))) as resp:
+            self.assertIn("1.3 万字", resp.read().decode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

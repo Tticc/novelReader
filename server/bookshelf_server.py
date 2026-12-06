@@ -375,6 +375,7 @@ class BookshelfStore:
             base_sql = """
                 SELECT b.*,
                     (SELECT COUNT(*) FROM cached_chapters c WHERE c.book_key = b.book_key) AS cache_count,
+                    COALESCE((SELECT SUM(LENGTH(c.content_text)) FROM cached_chapters c WHERE c.book_key = b.book_key), 0) AS total_chars,
                     EXISTS(SELECT 1 FROM cached_chapters c WHERE c.chapter_url = b.chapter_url) AS has_cache,
                     (SELECT c.chapter_url FROM cached_chapters c WHERE c.book_key = b.book_key ORDER BY c.seq DESC, c.cached_at DESC LIMIT 1) AS latest_cached_url
                 FROM books b
@@ -409,6 +410,12 @@ class BookshelfStore:
             if not row:
                 return None
             d = dict(row)
+            d["total_chars"] = int(
+                self._conn.execute(
+                    "SELECT COALESCE(SUM(LENGTH(content_text)), 0) FROM cached_chapters WHERE book_key = ?",
+                    (book_key,),
+                ).fetchone()[0]
+            )
             d["is_complete"] = self._is_book_complete_locked(book_key)
         return d
 
@@ -678,6 +685,13 @@ def format_relative_time(ts: int) -> str:
     if diff < 86400:
         return f"{diff // 3600} 小时前"
     return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+def format_wan_words(total_chars: int) -> str:
+    """将总字数换算为以万为单位的四舍五入一位小数字符串。"""
+    chars = max(0, int(total_chars or 0))
+    tenths = (chars + 500) // 1000
+    return f"{tenths // 10}.{tenths % 10} 万字"
 
 
 _ICON_CACHE: dict[int, bytes] = {}
@@ -1016,9 +1030,15 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
         pin_badge = '<span class="badge pin">置顶</span>' if b.get("pinned") else ""
         site_badge = f'<span class="badge">{esc(b.get("site_name") or "网页")}</span>'
         cache_count = int(b.get("cache_count") or 0)
+        total_chars = int(b.get("total_chars") or 0)
         cache_badge = (
             f'<span class="badge cache">已离线 {cache_count} 章</span>'
             if cache_count > 0
+            else ""
+        )
+        words_badge = (
+            f'<span class="badge words">{esc(format_wan_words(total_chars))}</span>'
+            if cache_count > 0 and total_chars > 0
             else ""
         )
         complete_badge = (
@@ -1052,7 +1072,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
               <div class="card-top">
                 <div class="title-wrap">
                   <h2>{esc(b["book_title"])}</h2>
-                  <div class="badges">{pin_badge}{site_badge}{cache_badge}{complete_badge}<span class="time">{esc(format_relative_time(b["updated_at"]))}</span></div>
+                  <div class="badges">{pin_badge}{site_badge}{cache_badge}{words_badge}{complete_badge}<span class="time">{esc(format_relative_time(b["updated_at"]))}</span></div>
                 </div>
                 <div class="mini-actions">
                   <form method="POST" action="/pin" class="inline-form">
@@ -1308,7 +1328,7 @@ def render_book_toc_html(
     </div>
     <section class="head-card">
       <h1>{esc(book["book_title"])}{' <span class="complete-badge">✓ 已囤完</span>' if total_all > 0 and book.get("is_complete") else ""}</h1>
-      <div class="sub">{esc(book.get("site_name") or "")} · 共已离线 {total_all} 章{f"（筛选命中 {total} 章）" if query else ""} · 每页 {page_size} 章</div>
+      <div class="sub">{esc(book.get("site_name") or "")} · 共已离线 {total_all} 章{f" · {esc(format_wan_words(book.get('total_chars') or 0))}" if total_all > 0 and int(book.get("total_chars") or 0) > 0 else ""}{f"（筛选命中 {total} 章）" if query else ""} · 每页 {page_size} 章</div>
       <div class="head-actions">
         {read_btn}
         <a class="btn {'ghost' if total_all > 0 else 'primary'}" href="{esc(book["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站打开</a>

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.12
+// @version      1.4.13
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -417,7 +417,12 @@
   function isCloudflareChallenge(doc) {
     if (!doc) return false;
     const title = (doc.title || '').trim().toLowerCase();
-    if (title === 'just a moment...' || title.includes('attention required')) {
+    if (
+      title === 'just a moment...' ||
+      title.includes('attention required') ||
+      title.includes('you have been blocked') ||
+      title.includes('请稍候')
+    ) {
       return true;
     }
     if (
@@ -1989,8 +1994,8 @@
           Accept: 'text/html,application/xhtml+xml',
         },
       });
-      if (res.status === 403 || res.status === 503) {
-        return { cfBlocked: true, url: targetUrl };
+      if (res.status === 403 || res.status === 429 || res.status === 503) {
+        return { cfBlocked: true, status: res.status, url: targetUrl };
       }
       if (!res.ok) {
         throw new Error('HTTP_' + res.status);
@@ -2003,7 +2008,7 @@
       );
       const parsedDoc = new win.DOMParser().parseFromString(html, 'text/html');
       const data = extractChapterData(parsedDoc, targetUrl, targetProfile, true);
-      if (data) {
+      if (data && !data.cfBlocked) {
         if (chapterCache.size >= 8) {
           const oldestKey = chapterCache.keys().next().value;
           if (oldestKey !== (currentChapter && currentChapter.url)) {
@@ -2398,7 +2403,10 @@
               maxRetries: RETRY_MAX,
               delayMs: RETRY_DELAY_MS,
               shouldAbort: isJobAborted,
-              validateResult: (d) => Boolean(d && !d.cfBlocked),
+              // 403/429/503 或 Cloudflare 验证页直接放行返回给外层立即熔断，绝不反复重试撞风控
+              validateResult: (d) => Boolean(d),
+              isRetryable: (err) =>
+                !/^HTTP_(403|429|503)$/.test(String((err && err.message) || '')),
               onRetry: (retryIdx) =>
                 setJobStatusNote('抓章重试' + retryIdx + '/' + RETRY_MAX),
             });
@@ -2424,9 +2432,20 @@
           }
           if (isJobAborted()) break;
           if (!data || data.cfBlocked) {
-            showToast(
-              '已新缓存 ' + crawlJob.done + ' 章（遇到原站人机验证已暂停）'
-            );
+            const st = data && data.status ? String(data.status) : '';
+            if (data && data.status === 429) {
+              showToast(
+                '已新缓存 ' + crawlJob.done + ' 章（原站限流 429，已立即熔断停止）'
+              );
+            } else {
+              showToast(
+                '已新缓存 ' +
+                  crawlJob.done +
+                  ' 章（遇到原站风控/验证' +
+                  (st ? ' ' + st : '') +
+                  '，已立即熔断停止）'
+              );
+            }
             return { hitCf: true, lastNext: '' };
           }
           if (data.disableSpaSwap) {

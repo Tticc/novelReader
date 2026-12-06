@@ -518,6 +518,14 @@ function parseHtml(html) {
   assert.equal(NCRCore.isCloudflareChallenge(cfDoc), true);
   const cfRes = NCRCore.extractChapterData(cfDoc, 'https://www.69shuba.com/txt/1/2');
   assert.equal(cfRes.cfBlocked, true);
+  assert.equal(
+    NCRCore.isCloudflareChallenge(parseHtml('<html><head><title>请稍候…</title></head><body></body></html>')),
+    true
+  );
+  assert.equal(
+    NCRCore.isCloudflareChallenge(parseHtml('<html><head><title>Sorry, you have been blocked</title></head><body></body></html>')),
+    true
+  );
 }
 
 // 7. 通用兜底解析测试
@@ -613,6 +621,40 @@ await (async () => {
     (err) => err && err.aborted === true
   );
   assert.equal(abortCalls, 1);
+
+  // 8d. 403 / 429 / 503 拦截应立即熔断返回（仅 1 次尝试，绝不重复撞风控）
+  let blockedCalls = 0;
+  const blockedRes = await NCRCore.runWithRetry(
+    async () => {
+      blockedCalls += 1;
+      return { cfBlocked: true, status: 403 };
+    },
+    {
+      delayMs: 10,
+      validateResult: (d) => Boolean(d),
+    }
+  );
+  assert.equal(blockedRes.cfBlocked, true);
+  assert.equal(blockedCalls, 1);
+
+  for (const code of [403, 429, 503]) {
+    let errCalls = 0;
+    await assert.rejects(
+      () =>
+        NCRCore.runWithRetry(
+          async () => {
+            errCalls += 1;
+            throw new Error('HTTP_' + code);
+          },
+          {
+            delayMs: 10,
+            isRetryable: (err) => !/^HTTP_(403|429|503)$/.test(String((err && err.message) || '')),
+          }
+        ),
+      new RegExp('HTTP_' + code)
+    );
+    assert.equal(errCalls, 1);
+  }
 })();
 
 // 9. 超短章节 / 作者请假条解析测试（如“月底请假条：请假一天。”）

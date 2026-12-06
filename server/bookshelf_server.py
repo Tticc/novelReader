@@ -12,9 +12,11 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import threading
 import time
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_HOST = os.environ.get("NCR_HOST", "100.73.31.5")
@@ -506,34 +508,82 @@ class BookshelfStore:
                 if n:
                     next_cached = n["chapter_url"]
 
-            if not prev_cached or not next_cached:
-                ordered = self._conn.execute(
-                    """
-                    SELECT chapter_url FROM cached_chapters
-                    WHERE book_key = ?
-                    ORDER BY seq ASC, cached_at ASC
-                    """,
-                    (book_key,),
-                ).fetchall()
-                urls = [r["chapter_url"] for r in ordered]
-                if chapter_url in urls:
-                    idx = urls.index(chapter_url)
-                    if not prev_cached and idx > 0:
-                        prev_cached = urls[idx - 1]
-                    if not next_cached and idx + 1 < len(urls):
-                        next_cached = urls[idx + 1]
-                    item["_toc_page"] = (idx // 50) + 1
+            ordered = self._conn.execute(
+                """
+                SELECT chapter_url FROM cached_chapters
+                WHERE book_key = ?
+                ORDER BY seq ASC, cached_at ASC
+                """,
+                (book_key,),
+            ).fetchall()
+            urls = [r["chapter_url"] for r in ordered]
+            item["_total_cached"] = len(urls)
+            if chapter_url in urls:
+                idx = urls.index(chapter_url)
+                if not prev_cached and idx > 0:
+                    prev_cached = urls[idx - 1]
+                if not next_cached and idx + 1 < len(urls):
+                    next_cached = urls[idx + 1]
+                item["_chapter_index"] = idx + 1
+                item["_toc_page"] = (idx // 50) + 1
             else:
-                pos_row = self._conn.execute(
-                    """
-                    SELECT COUNT(*) FROM cached_chapters
-                    WHERE book_key = ? AND (seq < ? OR (seq = ? AND cached_at < ?))
-                    """,
-                    (book_key, item["seq"], item["seq"], item["cached_at"]),
-                ).fetchone()
-                item["_toc_page"] = (int(pos_row[0]) // 50) + 1
+                item["_chapter_index"] = 1
+                item["_toc_page"] = 1
 
             return item, prev_cached, next_cached
+
+    def update_reading_progress(
+        self, book_key: str, chapter_title: str, chapter_url: str
+    ) -> bool:
+        """离线阅读翻页时同步更新本书在书架中的最新阅读进度。"""
+        if not book_key or not is_safe_http_url(chapter_url):
+            return False
+        safe_url = chapter_url.strip()
+        clean_title = (chapter_title or "").strip() or safe_url
+        now = int(time.time())
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE books
+                SET chapter_title = ?, chapter_url = ?, updated_at = ?
+                WHERE book_key = ?
+                """,
+                (clean_title, safe_url, now, book_key),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def resolve_read_target(self, book_key: str) -> dict | None:
+        """动态解析某书当前应打开的阅读目标（优先当前进度离线缓存，其次最新缓存，最后原站）。"""
+        if not book_key:
+            return None
+        with self._lock:
+            book_row = self._conn.execute(
+                "SELECT * FROM books WHERE book_key = ?", (book_key,)
+            ).fetchone()
+            if not book_row:
+                return None
+            book = dict(book_row)
+            cur_url = book.get("chapter_url") or ""
+            if cur_url:
+                hit = self._conn.execute(
+                    "SELECT chapter_url FROM cached_chapters WHERE chapter_url = ?",
+                    (cur_url,),
+                ).fetchone()
+                if hit:
+                    return {"mode": "cache", "url": hit["chapter_url"], "book": book}
+            latest = self._conn.execute(
+                """
+                SELECT chapter_url FROM cached_chapters
+                WHERE book_key = ?
+                ORDER BY seq DESC, cached_at DESC
+                LIMIT 1
+                """,
+                (book_key,),
+            ).fetchone()
+            if latest:
+                return {"mode": "cache", "url": latest["chapter_url"], "book": book}
+            return {"mode": "online", "url": cur_url, "book": book}
 
     def toggle_pin(self, book_key: str) -> None:
         with self._lock:
@@ -585,6 +635,252 @@ def format_relative_time(ts: int) -> str:
     return time.strftime("%m-%d %H:%M", time.localtime(ts))
 
 
+_ICON_CACHE: dict[int, bytes] = {}
+_ICON_LOCK = threading.Lock()
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack("!I", len(data)) + chunk_type + data + struct.pack("!I", crc)
+
+
+def generate_app_icon_png(size: int) -> bytes:
+    """使用纯 Python 标准库生成暖羊皮纸精装书风格的 PNG 应用图标。"""
+    s = max(64, min(512, int(size)))
+    bg = (0xF6, 0xF1, 0xE7)
+    shadow = (0xE0, 0xD6, 0xC4)
+    cover = (0x9A, 0x5B, 0x13)
+    spine = (0x78, 0x43, 0x0B)
+    page = (0xFF, 0xFD, 0xF8)
+    page_edge = (0xE6, 0xDB, 0xC8)
+    ribbon = (0xD9, 0x6B, 0x27)
+    line_col = (0xF6, 0xEB, 0xD8)
+
+    # 书本主体边界（按比例缩放）
+    bx0 = int(s * 0.21)
+    bx1 = int(s * 0.79)
+    by0 = int(s * 0.16)
+    by1 = int(s * 0.84)
+    rad = max(4, int(s * 0.065))
+    spine_x1 = bx0 + max(6, int(s * 0.10))
+    page_x0 = bx1 - max(6, int(s * 0.06))
+    page_y0 = by0 + max(4, int(s * 0.035))
+    page_y1 = by1 - max(4, int(s * 0.035))
+    sh_dx = max(2, int(s * 0.025))
+    sh_dy = max(3, int(s * 0.03))
+
+    # 书签丝带边界（顶部伸出一点）
+    rib_x0 = int(s * 0.60)
+    rib_x1 = int(s * 0.69)
+    rib_y0 = by0 - max(3, int(s * 0.02))
+    rib_y1 = int(s * 0.41)
+    rib_notch = max(3, int(s * 0.04))
+
+    # 封面标题与排版横线
+    lx0 = spine_x1 + max(6, int(s * 0.07))
+    lx1_long = page_x0 - max(6, int(s * 0.07))
+    lx1_short = lx0 + int((lx1_long - lx0) * 0.65)
+    lh = max(3, int(s * 0.032))
+    lines = [
+        (int(s * 0.34), lx0, lx1_long, lh + max(1, lh // 2)),
+        (int(s * 0.45), lx0, lx1_long, lh),
+        (int(s * 0.54), lx0, lx1_short, lh),
+        (int(s * 0.63), lx0, lx1_long, lh),
+    ]
+
+    def in_rounded_rect(x: int, y: int, x0: int, y0: int, x1: int, y1: int, r: int) -> bool:
+        if x < x0 or x >= x1 or y < y0 or y >= y1:
+            return False
+        cx = x0 + r if x < x0 + r else (x1 - 1 - r if x > x1 - 1 - r else x)
+        cy = y0 + r if y < y0 + r else (y1 - 1 - r if y > y1 - 1 - r else y)
+        dx = x - cx
+        dy = y - cy
+        return (dx * dx + dy * dy) <= r * r
+
+    raw = bytearray()
+    bg_row = bytes(bg) * s
+    rib_mid = (rib_x0 + rib_x1) // 2
+
+    for y in range(s):
+        raw.append(0)  # PNG filter type 0 (None)
+        if y < rib_y0 - 1 or y > by1 + sh_dy + 1:
+            raw.extend(bg_row)
+            continue
+        row = bytearray(bg_row)
+        for x in range(max(0, bx0 - 2), min(s, bx1 + sh_dx + 2)):
+            px = None
+            if in_rounded_rect(x, y, bx0 + sh_dx, by0 + sh_dy, bx1 + sh_dx, by1 + sh_dy, rad):
+                px = shadow
+            if in_rounded_rect(x, y, bx0, by0, bx1, by1, rad):
+                if x < spine_x1:
+                    px = spine
+                elif x >= page_x0 and page_y0 <= y < page_y1:
+                    px = page_edge if x == page_x0 else page
+                else:
+                    px = cover
+                    for ly, lx_start, lx_end, l_thick in lines:
+                        if ly <= y < ly + l_thick and lx_start <= x < lx_end:
+                            px = line_col
+                            break
+            # 顶部书签丝带（底端带 V 型缺口）
+            if rib_x0 <= x < rib_x1 and rib_y0 <= y < rib_y1:
+                dist_mid = abs(x - rib_mid)
+                max_y = rib_y1 - max(0, rib_notch - int(dist_mid * rib_notch / max(1, (rib_x1 - rib_x0) // 2)))
+                if y < max_y:
+                    px = ribbon
+            if px is not None:
+                off = x * 3
+                row[off] = px[0]
+                row[off + 1] = px[1]
+                row[off + 2] = px[2]
+        raw.extend(row)
+
+    ihdr = struct.pack("!IIBBBBB", s, s, 8, 2, 0, 0, 0)  # 8-bit RGB
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def get_app_icon_png(size: int) -> bytes:
+    with _ICON_LOCK:
+        cached = _ICON_CACHE.get(size)
+        if cached is not None:
+            return cached
+        data = generate_app_icon_png(size)
+        _ICON_CACHE[size] = data
+        return data
+
+
+def build_manifest_dict() -> dict:
+    return {
+        "name": "小说书架 - Novel Clean Reader",
+        "short_name": "小说书架",
+        "description": "VPS 离线小说书架与纯净阅读器",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "portrait-primary",
+        "background_color": "#f6f1e7",
+        "theme_color": "#f6f1e7",
+        "icons": [
+            {
+                "src": "/icon-192.png",
+                "sizes": "192x192",
+                "type": "image/png",
+                "purpose": "any maskable",
+            },
+            {
+                "src": "/icon-512.png",
+                "sizes": "512x512",
+                "type": "image/png",
+                "purpose": "any maskable",
+            },
+        ],
+    }
+
+
+PWA_META_COMMON = """<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="小说书架">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">"""
+
+PWA_THEME_COLOR_AUTO = """<meta name="theme-color" content="#f6f1e7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f0f11" media="(prefers-color-scheme: dark)">"""
+
+# 首页冷启动恢复脚本：iOS 杀掉独立 App 后重开会从 start_url("/") 启动，
+# 此时根据 sessionStorage 判定为冷启动，若上次停留在阅读页或目录页则无闪烁恢复。
+PWA_HOME_BOOT_SCRIPT = """<script>
+(function(){
+  var LAST_KEY = 'ncr_pwa_last_view_v1';
+  var SESS_KEY = 'ncr_pwa_session_v1';
+  function isStandalone(){
+    return window.navigator.standalone === true ||
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  }
+  try {
+    var params = new URLSearchParams(window.location.search || '');
+    var forcedHome = params.get('home') === '1';
+    if (forcedHome) {
+      sessionStorage.setItem(SESS_KEY, '1');
+      localStorage.setItem(LAST_KEY, JSON.stringify({type: 'home', ts: Date.now()}));
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, '', '/');
+      }
+      return;
+    }
+    var hasSearch = !!(window.location.search && window.location.search.length > 1);
+    var alreadyBooted = sessionStorage.getItem(SESS_KEY) === '1';
+    sessionStorage.setItem(SESS_KEY, '1');
+    if (isStandalone() && !alreadyBooted && !hasSearch) {
+      var raw = localStorage.getItem(LAST_KEY);
+      if (raw) {
+        var last = JSON.parse(raw);
+        if (last && last.type === 'cache') {
+          if (last.bookKey) {
+            window.location.replace('/read?key=' + encodeURIComponent(last.bookKey));
+            return;
+          }
+          if (last.url && last.url.indexOf('/cache?') === 0) {
+            window.location.replace(last.url);
+            return;
+          }
+        } else if (last && last.type === 'book' && last.url && last.url.indexOf('/book?') === 0) {
+          window.location.replace(last.url);
+          return;
+        }
+      }
+    }
+    if (!hasSearch) {
+      localStorage.setItem(LAST_KEY, JSON.stringify({type: 'home', ts: Date.now()}));
+    }
+  } catch (e) {}
+})();
+</script>"""
+
+# 通用独立 App 导航与 bfcache 刷新脚本（站内跳转留在独立窗口，外链正常交由系统处理）
+PWA_STANDALONE_NAV_SCRIPT = """<script>
+(function(){
+  var LAST_KEY = 'ncr_pwa_last_view_v1';
+  var SESS_KEY = 'ncr_pwa_session_v1';
+  try { sessionStorage.setItem(SESS_KEY, '1'); } catch (e) {}
+  window.addEventListener('pageshow', function(e){
+    if (e.persisted) { window.location.reload(); }
+  });
+  var isStandalone = window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  document.addEventListener('click', function(e){
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    if (a.getAttribute('data-go-home') === '1') {
+      try { localStorage.setItem(LAST_KEY, JSON.stringify({type: 'home', ts: Date.now()})); } catch (err) {}
+    }
+    if (!isStandalone) return;
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (a.target === '_blank' || a.hasAttribute('download') || a.getAttribute('data-no-pwa-intercept') === '1') return;
+    var href = a.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) return;
+    try {
+      var u = new URL(a.href, window.location.href);
+      if (u.origin === window.location.origin && u.pathname !== '/script' && u.pathname !== '/novel-clean-reader.user.js') {
+        e.preventDefault();
+        window.location.href = u.href;
+      }
+    } catch (err) {}
+  });
+})();
+</script>"""
+
+
 BASE_THEME_CSS = """
   :root {
     --bg: #f6f1e7; --card: #fffdf8; --text: #2b241d; --muted: #7c6f5e;
@@ -596,11 +892,13 @@ BASE_THEME_CSS = """
       --border: rgba(255,255,255,0.12); --accent: #d48932; --btn: #26262b;
     }
   }
-  * { box-sizing: border-box; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { touch-action: manipulation; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-    padding: calc(env(safe-area-inset-top, 12px) + 12px) 14px calc(env(safe-area-inset-bottom, 16px) + 28px);
+    padding: calc(env(safe-area-inset-top, 0px) + 14px) calc(env(safe-area-inset-right, 0px) + 14px) calc(env(safe-area-inset-bottom, 0px) + 28px) calc(env(safe-area-inset-left, 0px) + 14px);
+    min-height: 100vh;
   }
   .wrap { max-width: 720px; margin: 0 auto; }
   .btn {
@@ -612,6 +910,36 @@ BASE_THEME_CSS = """
   .btn.ghost { background: transparent; }
   .btn.danger { color: #c94a4a; }
 """
+
+
+def render_not_found_html(message: str, clear_last_view: bool = True) -> str:
+    esc = html.escape
+    clear_js = (
+        "<script>try{localStorage.removeItem('ncr_pwa_last_view_v1');}catch(e){}</script>"
+        if clear_last_view
+        else ""
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+{PWA_META_COMMON}
+{PWA_THEME_COLOR_AUTO}
+<title>{esc(message)} - 小说书架</title>
+<style>
+{BASE_THEME_CSS}
+  .box {{ max-width: 420px; margin: 48px auto; background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 24px; text-align: center; }}
+  h1 {{ font-size: 18px; margin: 0 0 14px; }}
+</style>
+{clear_js}
+</head>
+<body>
+  <div class="box">
+    <h1>{esc(message)}</h1>
+    <a class="btn primary" href="/?home=1" data-go-home="1">返回书架</a>
+  </div>
+{PWA_STANDALONE_NAV_SCRIPT}
+</body>
+</html>"""
 
 
 def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") -> str:
@@ -627,18 +955,24 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
             else ""
         )
 
-        offline_btns = ""
-        if cache_count > 0:
-            toc_href = "/book?" + urllib.parse.urlencode({"key": b["book_key"]})
-            read_target = b["chapter_url"] if b.get("has_cache") else (b.get("latest_cached_url") or "")
-            if read_target:
-                cache_href = "/cache?" + urllib.parse.urlencode({"url": read_target})
-                offline_btns += f'<a class="btn ghost" href="{esc(cache_href)}">离线续读</a>'
-            offline_btns += f'<a class="btn ghost" href="{esc(toc_href)}">离线目录 ({cache_count})</a>'
-
         cat_btn = ""
         if b.get("catalog_url"):
-            cat_btn = f'<a class="btn ghost" href="{esc(b["catalog_url"])}">原站目录</a>'
+            cat_btn = f'<a class="btn ghost" href="{esc(b["catalog_url"])}" target="_blank" rel="noopener noreferrer">原站目录</a>'
+
+        if cache_count > 0:
+            read_href = "/read?" + urllib.parse.urlencode({"key": b["book_key"]})
+            toc_href = "/book?" + urllib.parse.urlencode({"key": b["book_key"]})
+            actions_html = (
+                f'<a class="btn primary" href="{esc(read_href)}">继续阅读</a>'
+                f'<a class="btn" href="{esc(toc_href)}">离线目录 ({cache_count})</a>'
+                f'<a class="btn ghost" href="{esc(b["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站打开</a>'
+                f"{cat_btn}"
+            )
+        else:
+            actions_html = (
+                f'<a class="btn primary" href="{esc(b["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站阅读</a>'
+                f"{cat_btn}"
+            )
 
         cards_html.append(
             f"""
@@ -661,9 +995,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
               </div>
               <p class="chapter-name">读至：{esc(b["chapter_title"])}</p>
               <div class="card-actions">
-                <a class="btn primary" href="{esc(b["chapter_url"])}">继续阅读</a>
-                {offline_btns}
-                {cat_btn}
+                {actions_html}
               </div>
             </article>
             """
@@ -679,9 +1011,9 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#f6f1e7">
+{PWA_META_COMMON}
+{PWA_THEME_COLOR_AUTO}
+{PWA_HOME_BOOT_SCRIPT}
 <title>我的小说书架 - Novel Clean Reader</title>
 <style>
 {BASE_THEME_CSS}
@@ -734,7 +1066,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
   <div class="wrap">
     <header>
       <h1>小说书架</h1>
-      <a class="btn" href="/script">下载/更新脚本</a>
+      <a class="btn" href="/script" target="_blank" rel="noopener noreferrer" data-no-pwa-intercept="1">下载/更新脚本</a>
     </header>
     {notice_html}
     <form class="search-bar" method="GET" action="/">
@@ -754,6 +1086,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
       </form>
     </details>
   </div>
+{PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
 
@@ -787,6 +1120,13 @@ def render_book_toc_html(
     locate_btn = ""
     if progress_page > 0 and progress_page != page:
         locate_btn = f'<a class="btn" href="{esc(make_toc_url(p=progress_page, d=desc, q=""))}">定位当前 (第{progress_page}页)</a>'
+
+    read_href = "/read?" + urllib.parse.urlencode({"key": book_key})
+    read_btn = (
+        f'<a class="btn primary" href="{esc(read_href)}">继续阅读</a>'
+        if total_all > 0
+        else ""
+    )
 
     items_html = []
     for ch in chapters:
@@ -845,9 +1185,8 @@ def render_book_toc_html(
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#f6f1e7">
+{PWA_META_COMMON}
+{PWA_THEME_COLOR_AUTO}
 <title>{esc(book["book_title"])} - 离线目录</title>
 <style>
 {BASE_THEME_CSS}
@@ -883,7 +1222,7 @@ def render_book_toc_html(
 <body>
   <div class="wrap">
     <div class="topbar">
-      <a class="btn" href="/">← 返回书架</a>
+      <a class="btn" href="/?home=1" data-go-home="1">← 返回书架</a>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         {locate_btn}
         <a class="btn" href="{esc(toggle_order_href)}">{"切回正序" if desc else "倒序看最新"}</a>
@@ -893,7 +1232,8 @@ def render_book_toc_html(
       <h1>{esc(book["book_title"])}</h1>
       <div class="sub">{esc(book.get("site_name") or "")} · 共已离线 {total_all} 章{f"（筛选命中 {total} 章）" if query else ""} · 每页 {page_size} 章</div>
       <div class="head-actions">
-        <a class="btn primary" href="{esc(book["chapter_url"])}">去原站继续读</a>
+        {read_btn}
+        <a class="btn {'ghost' if total_all > 0 else 'primary'}" href="{esc(book["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站打开</a>
         <form method="POST" action="/cache/delete" class="inline-form" onsubmit="return confirm('确定清空本书所有离线章节缓存吗？（保留书架进度）')">
           <input type="hidden" name="book_key" value="{esc(book_key)}">
           <button type="submit" class="btn danger">清空离线缓存</button>
@@ -911,6 +1251,17 @@ def render_book_toc_html(
     <div class="toc-list">{list_body}</div>
     {pager_html}
   </div>
+<script>
+try {{
+  localStorage.setItem('ncr_pwa_last_view_v1', JSON.stringify({{
+    type: 'book',
+    url: window.location.pathname + window.location.search,
+    bookKey: {json.dumps(book_key)},
+    ts: Date.now()
+  }}));
+}} catch (e) {{}}
+</script>
+{PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
 
@@ -925,11 +1276,11 @@ def render_sync_result_html(book_title: str, chapter_title: str, chapter_url: st
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+{PWA_META_COMMON}
+{PWA_THEME_COLOR_AUTO}
 <title>已同步到 VPS 书架</title>
 <style>
-  body {{ font-family: -apple-system, sans-serif; background: #f6f1e7; color: #2b241d; margin: 0; padding: 36px 20px; text-align: center; }}
+  body {{ font-family: -apple-system, sans-serif; background: #f6f1e7; color: #2b241d; margin: 0; padding: calc(env(safe-area-inset-top, 0px) + 36px) 20px calc(env(safe-area-inset-bottom, 0px) + 20px); text-align: center; }}
   .card {{ max-width: 420px; margin: 0 auto; background: #fffdf8; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }}
   h1 {{ font-size: 19px; margin: 0 0 8px; }}
   p {{ font-size: 14px; color: #6e6253; line-height: 1.6; }}
@@ -947,72 +1298,778 @@ def render_sync_result_html(book_title: str, chapter_title: str, chapter_url: st
     <p>{"正在自动返回阅读页面..." if auto_return else "进度已保存。"}</p>
     <div class="actions">
       <a class="primary" href="{esc(chapter_url)}">继续阅读</a>
-      <a class="secondary" href="/">查看书架</a>
+      <a class="secondary" href="/?home=1" data-go-home="1">查看书架</a>
     </div>
   </div>
 </body>
 </html>"""
 
 
-def render_cached_chapter_html(row: dict, prev_cached_url: str = "", next_cached_url: str = "") -> str:
-    esc = html.escape
-    paragraphs = [
-        f"<p>{esc(line.strip())}</p>"
-        for line in (row.get("content_text") or "").splitlines()
-        if line.strip()
-    ]
+def _chapter_paragraphs(content_text: str) -> list[str]:
+    return [line.strip() for line in (content_text or "").splitlines() if line.strip()]
+
+
+def build_cache_payload(row: dict, prev_cached_url: str = "", next_cached_url: str = "") -> dict:
     toc_page = int(row.get("_toc_page") or 1)
     toc_href = "/book?" + urllib.parse.urlencode({"key": row["book_key"], "page": str(toc_page)})
+    return {
+        "ok": True,
+        "book_key": row["book_key"],
+        "book_title": row["book_title"],
+        "chapter_title": row["chapter_title"],
+        "chapter_url": row["chapter_url"],
+        "paragraphs": _chapter_paragraphs(row.get("content_text") or ""),
+        "prev_cached_url": prev_cached_url or "",
+        "next_cached_url": next_cached_url or "",
+        "toc_page": toc_page,
+        "toc_href": toc_href,
+        "chapter_index": int(row.get("_chapter_index") or 1),
+        "total_cached": int(row.get("_total_cached") or 1),
+    }
+
+
+def render_cached_chapter_html(row: dict, prev_cached_url: str = "", next_cached_url: str = "") -> str:
+    esc = html.escape
+    payload = build_cache_payload(row, prev_cached_url, next_cached_url)
+    paragraphs_html = "".join(f"<p>{esc(p)}</p>" for p in payload["paragraphs"])
+    toc_href = payload["toc_href"]
+    prev_href = "/cache?" + urllib.parse.urlencode({"url": prev_cached_url}) if prev_cached_url else ""
+    next_href = "/cache?" + urllib.parse.urlencode({"url": next_cached_url}) if next_cached_url else ""
+    progress_text = f"离线 {payload['chapter_index']}/{payload['total_cached']} 章"
+    initial_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+
     prev_btn = (
-        f'<a class="nav-btn" href="{esc("/cache?" + urllib.parse.urlencode({"url": prev_cached_url}))}">上一章</a>'
-        if prev_cached_url
-        else '<span class="nav-btn disabled">上一章</span>'
+        f'<a id="r-foot-prev" class="nav-btn" data-nav="prev" href="{esc(prev_href)}">上一章</a>'
+        if prev_href
+        else '<a id="r-foot-prev" class="nav-btn disabled" data-nav="prev" href="#" aria-disabled="true">上一章</a>'
     )
     next_btn = (
-        f'<a class="nav-btn primary" href="{esc("/cache?" + urllib.parse.urlencode({"url": next_cached_url}))}">下一章</a>'
-        if next_cached_url
-        else '<span class="nav-btn disabled">已到缓存末章</span>'
+        f'<a id="r-foot-next" class="nav-btn primary" data-nav="next" href="{esc(next_href)}">下一章</a>'
+        if next_href
+        else '<a id="r-foot-next" class="nav-btn disabled" data-nav="next" href="#" aria-disabled="true">已到缓存末章</a>'
     )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#f6f1e7">
+{PWA_META_COMMON}
+<meta name="theme-color" id="ncr-theme-color" content="#f6f1e7">
 <title>{esc(row["chapter_title"])} - 离线阅读</title>
+<script>
+(function(){{
+  var THEMES = {{
+    paper: '#f6f1e7',
+    green: '#cce8cf',
+    light: '#ffffff',
+    oled: '#000000'
+  }};
+  try {{
+    var raw = localStorage.getItem('ncr_offline_settings_v1');
+    var s = raw ? JSON.parse(raw) : {{}};
+    var theme = s.theme;
+    if (!theme || !THEMES[theme]) {{
+      theme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
+    }}
+    document.documentElement.setAttribute('data-theme', theme);
+    var meta = document.getElementById('ncr-theme-color');
+    if (meta) meta.setAttribute('content', THEMES[theme]);
+  }} catch (e) {{}}
+}})();
+</script>
 <style>
-{BASE_THEME_CSS}
-  body {{ padding: calc(env(safe-area-inset-top, 12px) + 14px) 20px calc(env(safe-area-inset-bottom, 16px) + 56px); }}
-  .bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; font-size: 13px; color: var(--muted); gap: 10px; }}
-  .bar a {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
-  h1 {{ font-size: 24px; line-height: 1.38; margin: 0 0 20px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }}
-  article p {{ font-size: 19px; line-height: 1.85; text-indent: 2em; margin: 0 0 0.95em; text-align: justify; word-break: break-word; }}
-  .nav-row {{ display: flex; gap: 10px; margin-top: 32px; padding-top: 18px; border-top: 1px solid var(--border); }}
+  :root, html[data-theme="paper"] {{
+    --bg: #f6f1e7; --text: #2b241d; --muted: #7c6f5e; --bar-bg: rgba(240, 232, 217, 0.94);
+    --card: #efe7d8; --border: rgba(90,72,48,0.14); --accent: #9a5b13; --btn: #e8decb;
+  }}
+  html[data-theme="green"] {{
+    --bg: #cce8cf; --text: #1e3322; --muted: #4d6b53; --bar-bg: rgba(193, 226, 197, 0.94);
+    --card: #bfe0c3; --border: rgba(30,51,34,0.14); --accent: #1b6b3a; --btn: #b5dbb9;
+  }}
+  html[data-theme="light"] {{
+    --bg: #ffffff; --text: #1c1c1e; --muted: #6e6e73; --bar-bg: rgba(247, 247, 249, 0.94);
+    --card: #f2f2f7; --border: rgba(0,0,0,0.10); --accent: #0066cc; --btn: #ebebf0;
+  }}
+  html[data-theme="oled"] {{
+    --bg: #000000; --text: #b8b8be; --muted: #73737a; --bar-bg: rgba(20, 20, 22, 0.94);
+    --card: #161618; --border: rgba(255,255,255,0.12); --accent: #5ea1ff; --btn: #222226;
+  }}
+  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
+  html, body {{
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    touch-action: manipulation;
+    transition: background-color 0.16s ease, color 0.16s ease;
+  }}
+  body {{
+    font-family: var(--reader-font, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif);
+    min-height: 100vh;
+    padding: calc(env(safe-area-inset-top, 0px) + 12px) calc(env(safe-area-inset-right, 0px) + 20px) calc(env(safe-area-inset-bottom, 0px) + 40px) calc(env(safe-area-inset-left, 0px) + 20px);
+  }}
+  .wrap {{ max-width: 720px; margin: 0 auto; }}
+  .status-line {{
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    font-size: 12px; color: var(--muted); opacity: 0.82; margin-bottom: 14px;
+    white-space: nowrap; overflow: hidden;
+  }}
+  .status-line .book-name {{ overflow: hidden; text-overflow: ellipsis; }}
+  h1 {{
+    font-size: calc(var(--reader-fs, 19px) + 5px); line-height: 1.38; margin: 0 0 20px;
+    padding-bottom: 12px; border-bottom: 1px solid var(--border); font-weight: 700;
+    word-break: break-word;
+  }}
+  article p {{
+    font-size: var(--reader-fs, 19px); line-height: 1.85; text-indent: 2em;
+    margin: 0 0 0.95em; text-align: justify; word-break: break-word;
+  }}
+  #r-tail-spacer {{ height: 0px; width: 100%; }}
+  .nav-row {{
+    display: flex; gap: 10px; margin-top: 28px; padding-top: 18px;
+    border-top: 1px solid var(--border);
+  }}
   .nav-btn {{
     flex: 1; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
     border-radius: 11px; border: 1px solid var(--border); background: var(--btn);
-    color: var(--text); text-decoration: none; font-size: 15px; font-weight: 600;
+    color: var(--text); text-decoration: none; font-size: 15px; font-weight: 600; cursor: pointer;
   }}
   .nav-btn.primary {{ background: var(--accent); color: #fff; border-color: transparent; }}
-  .nav-btn.disabled {{ opacity: 0.4; pointer-events: none; }}
+  .nav-btn.disabled {{ opacity: 0.38; pointer-events: none; }}
+
+  /* 呼出式顶部 & 底部工具栏 */
+  .r-topbar, .r-bottombar {{
+    position: fixed; left: 0; right: 0; z-index: 50;
+    background: var(--bar-bg);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    transition: transform 0.22s ease, opacity 0.2s ease;
+    opacity: 0; pointer-events: none;
+  }}
+  .r-topbar {{
+    top: 0; border-bottom: 1px solid var(--border);
+    padding: calc(env(safe-area-inset-top, 0px) + 8px) calc(env(safe-area-inset-right, 0px) + 12px) 10px calc(env(safe-area-inset-left, 0px) + 12px);
+    transform: translateY(-100%);
+    display: flex; align-items: center; gap: 8px;
+  }}
+  .r-topbar.visible {{ transform: translateY(0); opacity: 1; pointer-events: auto; }}
+  .r-topbar-title {{
+    flex: 1; min-width: 0; text-align: center; font-size: 14px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }}
+  .r-bottombar {{
+    bottom: 0; border-top: 1px solid var(--border);
+    padding: 10px calc(env(safe-area-inset-right, 0px) + 12px) calc(env(safe-area-inset-bottom, 0px) + 10px) calc(env(safe-area-inset-left, 0px) + 12px);
+    transform: translateY(100%);
+    display: flex; gap: 8px; align-items: center;
+  }}
+  .r-bottombar.visible {{ transform: translateY(0); opacity: 1; pointer-events: auto; }}
+  .tb-btn {{
+    display: inline-flex; align-items: center; justify-content: center; min-height: 36px;
+    padding: 0 11px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--btn); color: var(--text); text-decoration: none; font-size: 13px; font-weight: 600;
+    white-space: nowrap; cursor: pointer;
+  }}
+  .tb-btn.primary {{ background: var(--accent); color: #fff; border-color: transparent; }}
+  .tb-btn.disabled {{ opacity: 0.38; pointer-events: none; }}
+  .r-bottombar .tb-btn {{ flex: 1; min-height: 40px; font-size: 14px; }}
+
+  /* 设置抽屉 */
+  .r-sheet {{
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    background: var(--card); border-top: 1px solid var(--border);
+    border-radius: 18px 18px 0 0;
+    padding: 16px calc(env(safe-area-inset-right, 0px) + 16px) calc(env(safe-area-inset-bottom, 0px) + 18px) calc(env(safe-area-inset-left, 0px) + 16px);
+    transform: translateY(110%); transition: transform 0.22s ease;
+    box-shadow: 0 -8px 28px rgba(0,0,0,0.16);
+    max-width: 720px; margin: 0 auto;
+  }}
+  .r-sheet.visible {{ transform: translateY(0); }}
+  .sheet-head {{
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 14px; font-size: 15px; font-weight: 700;
+  }}
+  .sheet-row {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px; font-size: 14px;
+  }}
+  .sheet-row:last-child {{ margin-bottom: 0; }}
+  .sheet-label {{ color: var(--muted); flex-shrink: 0; }}
+  .seg-group {{ display: flex; gap: 6px; flex: 1; justify-content: flex-end; flex-wrap: wrap; }}
+  .seg-btn {{
+    min-height: 34px; padding: 0 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--btn); color: var(--text);
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }}
+  .seg-btn.active {{ background: var(--accent); color: #fff; border-color: transparent; }}
+  .fs-val {{ min-width: 44px; text-align: center; font-weight: 700; font-size: 14px; line-height: 34px; }}
+
+  /* Toast 提示 */
+  .r-toast {{
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 74px);
+    transform: translateX(-50%) translateY(10px); opacity: 0; pointer-events: none;
+    background: rgba(28, 28, 30, 0.88); color: #fff; padding: 8px 15px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; z-index: 80; transition: opacity 0.2s, transform 0.2s;
+    white-space: nowrap; max-width: 86vw; overflow: hidden; text-overflow: ellipsis;
+  }}
+  .r-toast.show {{ opacity: 1; transform: translateX(-50%) translateY(0); }}
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="bar">
-      <a href="{esc(toc_href)}">← 离线目录</a>
-      <span>{esc(row["book_title"])}（离线模式）</span>
-      <a href="{esc(row["chapter_url"])}">原站打开</a>
+  <header class="r-topbar" id="r-topbar">
+    <a class="tb-btn" href="/?home=1" data-go-home="1">← 书架</a>
+    <div class="r-topbar-title" id="r-topbar-title">{esc(row["chapter_title"])}</div>
+    <a class="tb-btn" id="r-origin-link" href="{esc(row["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站</a>
+  </header>
+
+  <main class="wrap" id="r-main">
+    <div class="status-line">
+      <span class="book-name" id="r-book-name">{esc(row["book_title"])}</span>
+      <span id="r-progress-text">{esc(progress_text)}</span>
     </div>
-    <h1>{esc(row["chapter_title"])}</h1>
-    <article>{"".join(paragraphs)}</article>
+    <h1 id="r-title">{esc(row["chapter_title"])}</h1>
+    <article id="r-content">{paragraphs_html}</article>
+    <div id="r-tail-spacer"></div>
     <div class="nav-row">
       {prev_btn}
-      <a class="nav-btn" href="{esc(toc_href)}">目录</a>
+      <a id="r-foot-toc" class="nav-btn" href="{esc(toc_href)}">目录</a>
       {next_btn}
     </div>
-  </div>
+  </main>
+
+  <footer class="r-bottombar" id="r-bottombar">
+    <a id="r-bar-prev" class="tb-btn{' disabled' if not prev_href else ''}" data-nav="prev" href="{esc(prev_href or '#')}">上一章</a>
+    <a id="r-bar-toc" class="tb-btn" href="{esc(toc_href)}">目录</a>
+    <button id="r-bar-settings" type="button" class="tb-btn">设置</button>
+    <a id="r-bar-next" class="tb-btn primary{' disabled' if not next_href else ''}" data-nav="next" href="{esc(next_href or '#')}">下一章</a>
+  </footer>
+
+  <section class="r-sheet" id="r-sheet" aria-hidden="true">
+    <div class="sheet-head">
+      <span>阅读设置</span>
+      <button type="button" class="seg-btn" id="r-sheet-close">完成</button>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">主题配色</span>
+      <div class="seg-group" id="r-theme-group">
+        <button type="button" class="seg-btn" data-set-theme="paper">羊皮纸</button>
+        <button type="button" class="seg-btn" data-set-theme="green">豆沙绿</button>
+        <button type="button" class="seg-btn" data-set-theme="light">纯净白</button>
+        <button type="button" class="seg-btn" data-set-theme="oled">OLED 黑</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">字号大小</span>
+      <div class="seg-group">
+        <button type="button" class="seg-btn" id="r-fs-dec">A-</button>
+        <span class="fs-val" id="r-fs-val">19px</span>
+        <button type="button" class="seg-btn" id="r-fs-inc">A+</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">字体风格</span>
+      <div class="seg-group" id="r-font-group">
+        <button type="button" class="seg-btn" data-set-font="sans">黑体</button>
+        <button type="button" class="seg-btn" data-set-font="serif">宋体</button>
+        <button type="button" class="seg-btn" data-set-font="kai">楷体</button>
+      </div>
+    </div>
+    <div class="sheet-row">
+      <span class="sheet-label">点击翻屏</span>
+      <div class="seg-group">
+        <button type="button" class="seg-btn" id="r-tap-toggle">已开启</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="r-toast" id="r-toast"></div>
+
+<script>
+(function(){{
+  var LAST_KEY = 'ncr_pwa_last_view_v1';
+  var SESS_KEY = 'ncr_pwa_session_v1';
+  var SETTINGS_KEY = 'ncr_offline_settings_v1';
+  var SCROLL_KEY = 'ncr_offline_scroll_v1';
+
+  var THEME_COLORS = {{ paper: '#f6f1e7', green: '#cce8cf', light: '#ffffff', oled: '#000000' }};
+  var FONTS = {{
+    sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    serif: '"Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", Georgia, serif',
+    kai: '"Kaiti SC", "STKaiti", "KaiTi", "BiauKai", serif'
+  }};
+
+  var state = {initial_json};
+  var prefetchCache = new Map();
+  var loadingChapter = false;
+  var barsVisible = false;
+  var sheetVisible = false;
+  var toastTimer = null;
+  var scrollSaveTimer = null;
+
+  var elTopbar = document.getElementById('r-topbar');
+  var elBottombar = document.getElementById('r-bottombar');
+  var elSheet = document.getElementById('r-sheet');
+  var elTopTitle = document.getElementById('r-topbar-title');
+  var elOriginLink = document.getElementById('r-origin-link');
+  var elBookName = document.getElementById('r-book-name');
+  var elProgressText = document.getElementById('r-progress-text');
+  var elTitle = document.getElementById('r-title');
+  var elContent = document.getElementById('r-content');
+  var elTailSpacer = document.getElementById('r-tail-spacer');
+  var elFootPrev = document.getElementById('r-foot-prev');
+  var elFootToc = document.getElementById('r-foot-toc');
+  var elFootNext = document.getElementById('r-foot-next');
+  var elBarPrev = document.getElementById('r-bar-prev');
+  var elBarToc = document.getElementById('r-bar-toc');
+  var elBarNext = document.getElementById('r-bar-next');
+  var elToast = document.getElementById('r-toast');
+
+  function loadSettings() {{
+    var defTheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
+    var base = {{ theme: defTheme, fontSize: 19, fontFamily: 'sans', tapToPage: true }};
+    try {{
+      var raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) {{
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {{
+          if (THEME_COLORS[parsed.theme]) base.theme = parsed.theme;
+          if (typeof parsed.fontSize === 'number') base.fontSize = Math.max(15, Math.min(28, Math.round(parsed.fontSize)));
+          if (FONTS[parsed.fontFamily]) base.fontFamily = parsed.fontFamily;
+          if (typeof parsed.tapToPage === 'boolean') base.tapToPage = parsed.tapToPage;
+        }}
+      }}
+    }} catch (e) {{}}
+    return base;
+  }}
+
+  var settings = loadSettings();
+
+  function saveSettings() {{
+    try {{ localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }} catch (e) {{}}
+  }}
+
+  function applySettings() {{
+    document.documentElement.setAttribute('data-theme', settings.theme);
+    document.documentElement.style.setProperty('--reader-fs', settings.fontSize + 'px');
+    document.documentElement.style.setProperty('--reader-font', FONTS[settings.fontFamily] || FONTS.sans);
+    var meta = document.getElementById('ncr-theme-color');
+    if (meta && THEME_COLORS[settings.theme]) meta.setAttribute('content', THEME_COLORS[settings.theme]);
+    var fsVal = document.getElementById('r-fs-val');
+    if (fsVal) fsVal.textContent = settings.fontSize + 'px';
+    var tapBtn = document.getElementById('r-tap-toggle');
+    if (tapBtn) {{
+      tapBtn.textContent = settings.tapToPage ? '已开启' : '已关闭';
+      tapBtn.classList.toggle('active', !!settings.tapToPage);
+    }}
+    document.querySelectorAll('[data-set-theme]').forEach(function(b) {{
+      b.classList.toggle('active', b.getAttribute('data-set-theme') === settings.theme);
+    }});
+    document.querySelectorAll('[data-set-font]').forEach(function(b) {{
+      b.classList.toggle('active', b.getAttribute('data-set-font') === settings.fontFamily);
+    }});
+  }}
+
+  function showToast(msg) {{
+    if (!elToast) return;
+    elToast.textContent = msg;
+    elToast.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() {{ elToast.classList.remove('show'); }}, 1600);
+  }}
+
+  function setBars(visible) {{
+    barsVisible = !!visible;
+    elTopbar.classList.toggle('visible', barsVisible);
+    elBottombar.classList.toggle('visible', barsVisible);
+    if (!barsVisible) setSheet(false);
+  }}
+
+  function setSheet(visible) {{
+    sheetVisible = !!visible;
+    elSheet.classList.toggle('visible', sheetVisible);
+    elSheet.setAttribute('aria-hidden', sheetVisible ? 'false' : 'true');
+  }}
+
+  function cachePageHref(chUrl) {{
+    return '/cache?url=' + encodeURIComponent(chUrl);
+  }}
+
+  function recordLastView() {{
+    try {{
+      sessionStorage.setItem(SESS_KEY, '1');
+      localStorage.setItem(LAST_KEY, JSON.stringify({{
+        type: 'cache',
+        url: cachePageHref(state.chapter_url),
+        bookKey: state.book_key,
+        ts: Date.now()
+      }}));
+    }} catch (e) {{}}
+  }}
+
+  function loadScrollMap() {{
+    try {{
+      var raw = localStorage.getItem(SCROLL_KEY);
+      var map = raw ? JSON.parse(raw) : {{}};
+      return (map && typeof map === 'object') ? map : {{}};
+    }} catch (e) {{ return {{}}; }}
+  }}
+
+  function saveScrollPos(immediate) {{
+    var doSave = function() {{
+      try {{
+        var map = loadScrollMap();
+        map[state.chapter_url] = {{ y: Math.max(0, Math.round(window.scrollY || 0)), ts: Date.now() }};
+        var keys = Object.keys(map);
+        if (keys.length > 30) {{
+          keys.sort(function(a, b) {{ return (map[a].ts || 0) - (map[b].ts || 0); }});
+          for (var i = 0; i < keys.length - 30; i++) delete map[keys[i]];
+        }}
+        localStorage.setItem(SCROLL_KEY, JSON.stringify(map));
+      }} catch (e) {{}}
+    }};
+    if (immediate) {{
+      if (scrollSaveTimer) {{ clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }}
+      doSave();
+      return;
+    }}
+    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(doSave, 240);
+  }}
+
+  function restoreInitialScroll() {{
+    var map = loadScrollMap();
+    var rec = map[state.chapter_url];
+    if (rec && rec.y > 40) {{
+      requestAnimationFrame(function() {{
+        window.scrollTo(0, rec.y);
+      }});
+    }}
+  }}
+
+  function reportProgress(data) {{
+    try {{
+      fetch('/api/progress', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        keepalive: true,
+        body: JSON.stringify({{
+          book_key: data.book_key,
+          chapter_title: data.chapter_title,
+          chapter_url: data.chapter_url
+        }})
+      }}).catch(function() {{}});
+    }} catch (e) {{}}
+  }}
+
+  function setNavBtn(el, targetUrl, disabledText, enabledText) {{
+    if (!el) return;
+    if (targetUrl) {{
+      el.setAttribute('href', cachePageHref(targetUrl));
+      el.classList.remove('disabled');
+      el.removeAttribute('aria-disabled');
+      if (enabledText) el.textContent = enabledText;
+    }} else {{
+      el.setAttribute('href', '#');
+      el.classList.add('disabled');
+      el.setAttribute('aria-disabled', 'true');
+      if (disabledText) el.textContent = disabledText;
+    }}
+  }}
+
+  function prefetchNext() {{
+    var nextUrl = state.next_cached_url;
+    if (!nextUrl || prefetchCache.has(nextUrl)) return;
+    fetch('/api/cache?url=' + encodeURIComponent(nextUrl) + '&sync=0')
+      .then(function(r) {{ return r.ok ? r.json() : null; }})
+      .then(function(data) {{
+        if (data && data.ok) {{
+          if (prefetchCache.size >= 5) {{
+            var firstKey = prefetchCache.keys().next().value;
+            prefetchCache.delete(firstKey);
+          }}
+          prefetchCache.set(nextUrl, data);
+        }}
+      }})
+      .catch(function() {{}});
+  }}
+
+  function renderChapter(data, fromPrefetch) {{
+    state = data;
+    document.title = data.chapter_title + ' - 离线阅读';
+    elTopTitle.textContent = data.chapter_title;
+    elBookName.textContent = data.book_title;
+    elProgressText.textContent = '离线 ' + data.chapter_index + '/' + data.total_cached + ' 章';
+    elTitle.textContent = data.chapter_title;
+    elOriginLink.setAttribute('href', data.chapter_url);
+    elFootToc.setAttribute('href', data.toc_href);
+    elBarToc.setAttribute('href', data.toc_href);
+
+    var frag = document.createDocumentFragment();
+    (data.paragraphs || []).forEach(function(line) {{
+      var p = document.createElement('p');
+      p.textContent = line;
+      frag.appendChild(p);
+    }});
+    elContent.innerHTML = '';
+    elContent.appendChild(frag);
+    elTailSpacer.style.height = '0px';
+
+    setNavBtn(elFootPrev, data.prev_cached_url, '上一章', '上一章');
+    setNavBtn(elBarPrev, data.prev_cached_url, '上一章', '上一章');
+    setNavBtn(elFootNext, data.next_cached_url, '已到缓存末章', '下一章');
+    setNavBtn(elBarNext, data.next_cached_url, '末章', '下一章');
+
+    setBars(false);
+    window.scrollTo(0, 0);
+    if (window.history && window.history.replaceState) {{
+      window.history.replaceState(null, '', cachePageHref(data.chapter_url));
+    }}
+    recordLastView();
+    saveScrollPos(true);
+    if (fromPrefetch) {{
+      reportProgress(data);
+    }}
+    prefetchNext();
+  }}
+
+  function switchChapter(dir) {{
+    if (loadingChapter) return;
+    var targetUrl = dir === 'prev' ? state.prev_cached_url : state.next_cached_url;
+    if (!targetUrl) {{
+      showToast(dir === 'prev' ? '已经是缓存首章' : '已到缓存末章');
+      return;
+    }}
+    if (prefetchCache.has(targetUrl)) {{
+      var cached = prefetchCache.get(targetUrl);
+      prefetchCache.delete(targetUrl);
+      renderChapter(cached, true);
+      return;
+    }}
+    loadingChapter = true;
+    fetch('/api/cache?url=' + encodeURIComponent(targetUrl))
+      .then(function(r) {{
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.json();
+      }})
+      .then(function(data) {{
+        loadingChapter = false;
+        if (data && data.ok) {{
+          renderChapter(data, false);
+        }} else {{
+          window.location.href = cachePageHref(targetUrl);
+        }}
+      }})
+      .catch(function() {{
+        loadingChapter = false;
+        window.location.href = cachePageHref(targetUrl);
+      }});
+  }}
+
+  function collectTextLineRects() {{
+    var rects = [];
+    if (!elContent || !document.createRange) return rects;
+    var walker = document.createTreeWalker(elContent, NodeFilter.SHOW_TEXT, null);
+    var node;
+    var range = document.createRange();
+    while ((node = walker.nextNode())) {{
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      range.selectNodeContents(node);
+      var list = range.getClientRects();
+      for (var i = 0; i < list.length; i++) {{
+        var r = list[i];
+        if (r.height > 4 && r.width > 1) {{
+          rects.push({{ top: r.top, bottom: r.bottom }});
+        }}
+      }}
+    }}
+    rects.sort(function(a, b) {{ return a.top - b.top; }});
+    // 合并同一行的多个片段
+    var merged = [];
+    for (var j = 0; j < rects.length; j++) {{
+      var cur = rects[j];
+      if (!merged.length || Math.abs(cur.top - merged[merged.length - 1].top) > 6) {{
+        merged.push({{ top: cur.top, bottom: cur.bottom }});
+      }} else {{
+        merged[merged.length - 1].bottom = Math.max(merged[merged.length - 1].bottom, cur.bottom);
+      }}
+    }}
+    return merged;
+  }}
+
+  function pageScroll(direction) {{
+    var h = window.innerHeight || document.documentElement.clientHeight || 640;
+    var visibleTop = 18;
+    var visibleBottom = h - 18;
+    var lines = collectTextLineRects();
+    var curScroll = window.scrollY || 0;
+    var maxScroll = Math.max(0, (document.documentElement.scrollHeight || 0) - h);
+    var nearBottom = curScroll >= maxScroll - 16;
+
+    if (direction > 0) {{
+      if (nearBottom) {{
+        switchChapter('next');
+        return;
+      }}
+      var targetLine = null;
+      for (var i = 0; i < lines.length; i++) {{
+        var r = lines[i];
+        if (r.top < visibleBottom && r.bottom > visibleBottom - 2) {{
+          targetLine = r;
+          break;
+        }}
+      }}
+      if (!targetLine) {{
+        for (var k = lines.length - 1; k >= 0; k--) {{
+          var r2 = lines[k];
+          if (r2.top >= visibleTop && r2.bottom <= visibleBottom + 2) {{
+            targetLine = r2;
+            break;
+          }}
+        }}
+      }}
+      var delta = targetLine
+        ? Math.round(targetLine.top - visibleTop)
+        : Math.round(visibleBottom - visibleTop - 24);
+      if (delta <= 12) {{
+        window.scrollBy({{ top: Math.max(60, Math.round(visibleBottom - visibleTop - 24)), behavior: 'smooth' }});
+        return;
+      }}
+      var neededScroll = curScroll + delta;
+      if (elTailSpacer && neededScroll > maxScroll) {{
+        var curH = parseFloat(elTailSpacer.style.height) || 0;
+        elTailSpacer.style.height = Math.ceil(curH + (neededScroll - maxScroll)) + 'px';
+      }}
+      window.scrollBy({{ top: delta, behavior: 'smooth' }});
+    }} else {{
+      if (curScroll <= 4) {{
+        switchChapter('prev');
+        return;
+      }}
+      var firstLine = null;
+      for (var m = 0; m < lines.length; m++) {{
+        var r3 = lines[m];
+        if (r3.top >= Math.max(0, visibleTop - 5) && r3.bottom <= visibleBottom + 2) {{
+          firstLine = r3;
+          break;
+        }}
+      }}
+      var deltaUp = firstLine
+        ? -Math.round(visibleBottom - firstLine.bottom)
+        : -Math.round(visibleBottom - visibleTop - 24);
+      window.scrollBy({{
+        top: deltaUp < -12 ? deltaUp : -Math.round(visibleBottom - visibleTop - 24),
+        behavior: 'smooth'
+      }});
+    }}
+  }}
+
+  // 绑定事件
+  document.addEventListener('click', function(e) {{
+    var target = e.target;
+    if (!target || !target.closest) return;
+
+    var navEl = target.closest('[data-nav]');
+    if (navEl) {{
+      e.preventDefault();
+      if (!navEl.classList.contains('disabled')) {{
+        switchChapter(navEl.getAttribute('data-nav'));
+      }}
+      return;
+    }}
+
+    if (target.closest('#r-bar-settings')) {{
+      setSheet(!sheetVisible);
+      return;
+    }}
+    if (target.closest('#r-sheet-close')) {{
+      setSheet(false);
+      return;
+    }}
+
+    var themeBtn = target.closest('[data-set-theme]');
+    if (themeBtn) {{
+      settings.theme = themeBtn.getAttribute('data-set-theme');
+      applySettings();
+      saveSettings();
+      return;
+    }}
+    var fontBtn = target.closest('[data-set-font]');
+    if (fontBtn) {{
+      settings.fontFamily = fontBtn.getAttribute('data-set-font');
+      applySettings();
+      saveSettings();
+      return;
+    }}
+    if (target.closest('#r-fs-dec')) {{
+      settings.fontSize = Math.max(15, settings.fontSize - 1);
+      applySettings();
+      saveSettings();
+      return;
+    }}
+    if (target.closest('#r-fs-inc')) {{
+      settings.fontSize = Math.min(28, settings.fontSize + 1);
+      applySettings();
+      saveSettings();
+      return;
+    }}
+    if (target.closest('#r-tap-toggle')) {{
+      settings.tapToPage = !settings.tapToPage;
+      applySettings();
+      saveSettings();
+      return;
+    }}
+
+    // 工具栏、设置抽屉、链接、按钮内的点击不触发热区
+    if (target.closest('#r-topbar, #r-bottombar, #r-sheet, a, button, input, select')) {{
+      return;
+    }}
+
+    var sel = window.getSelection ? window.getSelection().toString() : '';
+    if (sel && sel.trim().length > 0) return;
+
+    if (sheetVisible) {{
+      setSheet(false);
+      setBars(false);
+      return;
+    }}
+    if (barsVisible) {{
+      setBars(false);
+      return;
+    }}
+
+    var h = window.innerHeight || document.documentElement.clientHeight || 640;
+    var ratio = e.clientY / Math.max(1, h);
+    if (!settings.tapToPage) {{
+      setBars(true);
+      return;
+    }}
+    if (ratio < 0.30) {{
+      pageScroll(-1);
+    }} else if (ratio <= 0.50) {{
+      setBars(true);
+    }} else {{
+      pageScroll(1);
+    }}
+  }});
+
+  window.addEventListener('scroll', function() {{
+    saveScrollPos(false);
+  }}, {{ passive: true }});
+
+  window.addEventListener('pagehide', function() {{
+    saveScrollPos(true);
+    recordLastView();
+  }});
+
+  document.addEventListener('visibilitychange', function() {{
+    if (document.visibilityState === 'hidden') {{
+      saveScrollPos(true);
+      recordLastView();
+    }}
+  }});
+
+  applySettings();
+  recordLastView();
+  restoreInitialScroll();
+  prefetchNext();
+}})();
+</script>
+{PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
 
@@ -1024,14 +2081,21 @@ def make_handler(store: BookshelfStore, script_path: str):
         def _send_bytes(self, status: int, data: bytes, content_type: str, extra_headers=None, head_only=False):
             headers = dict(extra_headers or {})
             accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
-            if "gzip" in accept_enc and len(data) >= 512 and "Content-Encoding" not in headers:
+            is_binary_image = content_type.startswith("image/")
+            if (
+                not is_binary_image
+                and "gzip" in accept_enc
+                and len(data) >= 512
+                and "Content-Encoding" not in headers
+            ):
                 data = gzip.compress(data, compresslevel=6)
                 headers["Content-Encoding"] = "gzip"
                 headers["Vary"] = "Accept-Encoding"
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            if not any(k.lower() == "cache-control" for k in headers):
+                self.send_header("Cache-Control", "no-store")
             for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
@@ -1041,19 +2105,29 @@ def make_handler(store: BookshelfStore, script_path: str):
         def _send_html(self, status: int, body: str, head_only=False):
             self._send_bytes(status, body.encode("utf-8"), "text/html; charset=utf-8", head_only=head_only)
 
-        def _send_json(self, status: int, obj: dict, head_only=False, compact=False):
+        def _send_json(self, status: int, obj: dict, head_only=False, compact=False, content_type="application/json; charset=utf-8", extra_headers=None):
             text = (
                 json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
                 if compact
                 else json.dumps(obj, ensure_ascii=False)
             )
+            hdrs = {"Access-Control-Allow-Origin": "*"}
+            if extra_headers:
+                hdrs.update(extra_headers)
             self._send_bytes(
                 status,
                 text.encode("utf-8"),
-                "application/json; charset=utf-8",
-                extra_headers={"Access-Control-Allow-Origin": "*"},
+                content_type,
+                extra_headers=hdrs,
                 head_only=head_only,
             )
+
+        def _send_redirect(self, status: int, location: str):
+            self.send_response(status)
+            self.send_header("Location", location)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _decode_form_bytes(self, val: str) -> str:
             raw_bytes = urllib.parse.unquote_to_bytes(val.replace("+", " "))
@@ -1121,6 +2195,48 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self._send_html(200, render_bookshelf_html(books, q, notice), head_only=head_only)
                 return
 
+            if parsed.path == "/manifest.json":
+                self._send_json(
+                    200,
+                    build_manifest_dict(),
+                    head_only=head_only,
+                    content_type="application/manifest+json; charset=utf-8",
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
+                return
+
+            if parsed.path in ("/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"):
+                size_map = {
+                    "/apple-touch-icon.png": 180,
+                    "/icon-192.png": 192,
+                    "/icon-512.png": 512,
+                }
+                png_data = get_app_icon_png(size_map[parsed.path])
+                self._send_bytes(
+                    200,
+                    png_data,
+                    "image/png",
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                    head_only=head_only,
+                )
+                return
+
+            if parsed.path == "/read":
+                book_key = qs.get("key", [""])[0]
+                target = store.resolve_read_target(book_key)
+                if not target:
+                    self._send_html(404, render_not_found_html("未找到该书籍"), head_only=head_only)
+                    return
+                if target["mode"] == "cache" and target.get("url"):
+                    loc = "/cache?" + urllib.parse.urlencode({"url": target["url"]})
+                    self._send_redirect(302, loc)
+                    return
+                if target.get("url") and is_safe_http_url(target["url"]):
+                    self._send_redirect(302, target["url"])
+                    return
+                self._send_redirect(302, "/book?" + urllib.parse.urlencode({"key": book_key}))
+                return
+
             if parsed.path == "/api/books":
                 q = qs.get("q", [""])[0]
                 self._send_json(200, {"ok": True, "books": store.list_books(q)}, head_only=head_only)
@@ -1140,7 +2256,7 @@ def make_handler(store: BookshelfStore, script_path: str):
                     page_size = 50
                 book = store.get_book(book_key)
                 if not book:
-                    self._send_html(404, "<h3>未找到该书籍</h3><a href='/'>返回书架</a>", head_only=head_only)
+                    self._send_html(404, render_not_found_html("未找到该书籍"), head_only=head_only)
                     return
                 page_data = store.list_cached_chapters_page(
                     book_key,
@@ -1183,10 +2299,15 @@ def make_handler(store: BookshelfStore, script_path: str):
 
             if parsed.path == "/cache":
                 ch_url = qs.get("url", [""])[0]
+                should_sync = qs.get("sync", ["1"])[0].lower() not in ("0", "false", "no")
                 row, prev_cached, next_cached = store.get_cached_chapter_with_neighbors(ch_url)
                 if not row:
-                    self._send_html(404, "<h3>未找到该章节的离线缓存</h3><a href='/'>返回书架</a>", head_only=head_only)
+                    self._send_html(404, render_not_found_html("未找到该章节的离线缓存"), head_only=head_only)
                     return
+                if not head_only and should_sync:
+                    store.update_reading_progress(
+                        row["book_key"], row["chapter_title"], row["chapter_url"]
+                    )
                 self._send_html(
                     200,
                     render_cached_chapter_html(row, prev_cached, next_cached),
@@ -1194,9 +2315,28 @@ def make_handler(store: BookshelfStore, script_path: str):
                 )
                 return
 
+            if parsed.path == "/api/cache":
+                ch_url = qs.get("url", [""])[0]
+                should_sync = qs.get("sync", ["1"])[0].lower() not in ("0", "false", "no")
+                row, prev_cached, next_cached = store.get_cached_chapter_with_neighbors(ch_url)
+                if not row:
+                    self._send_json(404, {"ok": False, "error": "not found"}, head_only=head_only)
+                    return
+                if not head_only and should_sync:
+                    store.update_reading_progress(
+                        row["book_key"], row["chapter_title"], row["chapter_url"]
+                    )
+                self._send_json(
+                    200,
+                    build_cache_payload(row, prev_cached, next_cached),
+                    head_only=head_only,
+                    compact=True,
+                )
+                return
+
             if parsed.path in ("/script", "/novel-clean-reader.user.js"):
                 if not os.path.isfile(script_path):
-                    self._send_html(404, "<h3>脚本文件未部署</h3>", head_only=head_only)
+                    self._send_html(404, render_not_found_html("脚本文件未部署", clear_last_view=False), head_only=head_only)
                     return
                 with open(script_path, "rb") as f:
                     data = f.read()
@@ -1229,22 +2369,32 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self._process_sync(params, want_json=want_json)
                 return
 
+            if parsed.path == "/api/progress":
+                book_key = str(params.get("book_key") or "")
+                chapter_title = str(params.get("chapter_title") or "")
+                chapter_url = str(params.get("chapter_url") or "")
+                if not book_key or not is_safe_http_url(chapter_url):
+                    self._send_json(400, {"ok": False, "error": "invalid progress params"})
+                    return
+                updated = store.update_reading_progress(book_key, chapter_title, chapter_url)
+                if not updated:
+                    self._send_json(404, {"ok": False, "error": "book not found"})
+                    return
+                self._send_json(200, {"ok": True, "book_key": book_key, "chapter_url": chapter_url})
+                return
+
             if parsed.path == "/pin":
                 book_key = str(params.get("book_key") or "")
                 if book_key:
                     store.toggle_pin(book_key)
-                self.send_response(303)
-                self.send_header("Location", "/")
-                self.end_headers()
+                self._send_redirect(303, "/")
                 return
 
             if parsed.path == "/delete":
                 book_key = str(params.get("book_key") or "")
                 if book_key:
                     store.delete_book(book_key)
-                self.send_response(303)
-                self.send_header("Location", "/")
-                self.end_headers()
+                self._send_redirect(303, "/")
                 return
 
             if parsed.path == "/cache/delete":
@@ -1254,12 +2404,10 @@ def make_handler(store: BookshelfStore, script_path: str):
                     book_key = store.delete_cached_chapter(ch_url) or book_key
                 elif book_key:
                     store.clear_book_cache(book_key)
-                self.send_response(303)
                 if book_key:
-                    self.send_header("Location", "/book?" + urllib.parse.urlencode({"key": book_key}))
+                    self._send_redirect(303, "/book?" + urllib.parse.urlencode({"key": book_key}))
                 else:
-                    self.send_header("Location", "/")
-                self.end_headers()
+                    self._send_redirect(303, "/")
                 return
 
             self.send_error(404)

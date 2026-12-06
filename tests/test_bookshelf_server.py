@@ -2,6 +2,7 @@ import base64
 import gzip
 import json
 import os
+import struct
 import tempfile
 import threading
 import unittest
@@ -69,8 +70,11 @@ class BookshelfServerTest(unittest.TestCase):
         with urllib.request.urlopen(self._url("/")) as resp:
             html_page = resp.read().decode("utf-8")
             self.assertIn("第6章 则拉托海港", html_page)
-            self.assertIn("离线续读", html_page)
+            self.assertIn("继续阅读", html_page)
+            self.assertIn("/read?key=", html_page)
             self.assertIn("离线目录 (1)", html_page)
+            self.assertIn("apple-mobile-web-app-capable", html_page)
+            self.assertIn("/manifest.json", html_page)
 
         # 2.5 预缓存后续两章（cache_only=True 不覆盖当前进度第6章）
         for ch_title, ch_url, prev_u, next_u, body_txt in [
@@ -306,6 +310,203 @@ class BookshelfServerTest(unittest.TestCase):
                 payload["links"][-1],
                 ["https://www.69shuba.com/txt/777/25", ""],
             )
+
+    def test_pwa_manifest_icons_and_meta(self):
+        # 1. /manifest.json 校验
+        with urllib.request.urlopen(self._url("/manifest.json")) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("application/manifest+json", resp.headers.get("Content-Type", ""))
+            manifest = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(manifest["display"], "standalone")
+            self.assertEqual(manifest["start_url"], "/")
+            self.assertEqual(manifest["scope"], "/")
+            self.assertTrue(manifest["theme_color"])
+            self.assertGreaterEqual(len(manifest["icons"]), 2)
+
+        # 2. PNG 图标校验（合法 PNG 头部与 IHDR 尺寸）
+        for path, expected_size in [
+            ("/apple-touch-icon.png", 180),
+            ("/icon-192.png", 192),
+            ("/icon-512.png", 512),
+        ]:
+            with urllib.request.urlopen(self._url(path)) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                raw = resp.read()
+                self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(raw[12:16], b"IHDR")
+                w, h = struct.unpack("!II", raw[16:24])
+                self.assertEqual((w, h), (expected_size, expected_size))
+
+        # 3. 首页、目录页、离线阅读页均注入 PWA 与安全区 meta
+        cat = "https://www.69shuba.com/book/888/"
+        self.store.upsert_progress(
+            book_title="PWA测试书",
+            chapter_title="第1章 开篇",
+            chapter_url="https://www.69shuba.com/txt/888/1",
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="第一段正文。\n第二段正文。",
+        )
+        for page_path in [
+            "/",
+            "/book?" + urllib.parse.urlencode({"key": cat}),
+            "/cache?" + urllib.parse.urlencode({"url": "https://www.69shuba.com/txt/888/1"}),
+        ]:
+            with urllib.request.urlopen(self._url(page_path)) as resp:
+                html_body = resp.read().decode("utf-8")
+                self.assertIn('name="apple-mobile-web-app-capable" content="yes"', html_body)
+                self.assertIn('rel="manifest" href="/manifest.json"', html_body)
+                self.assertIn('rel="apple-touch-icon"', html_body)
+                self.assertIn("viewport-fit=cover", html_body)
+                self.assertIn("safe-area-inset", html_body)
+
+    def test_offline_reading_auto_saves_progress_and_read_redirect(self):
+        cat = "https://www.69shuba.com/book/555/"
+        u1 = "https://www.69shuba.com/txt/555/1"
+        u2 = "https://www.69shuba.com/txt/555/2"
+        u3 = "https://www.69shuba.com/txt/555/3"
+
+        self.store.upsert_progress(
+            book_title="自动进度测试",
+            chapter_title="第1章 起点",
+            chapter_url=u1,
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="第1章内容",
+            next_url=u2,
+            cache_only=False,
+        )
+        self.store.upsert_progress(
+            book_title="自动进度测试",
+            chapter_title="第2章 进阶",
+            chapter_url=u2,
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="第2章内容",
+            prev_url=u1,
+            next_url=u3,
+            cache_only=True,
+        )
+        self.store.upsert_progress(
+            book_title="自动进度测试",
+            chapter_title="第3章 高潮",
+            chapter_url=u3,
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="第3章内容",
+            prev_url=u2,
+            cache_only=True,
+        )
+
+        # 不自动跟随重定向的 opener，用于校验 302 Location 和 Cache-Control
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        no_redir_opener = urllib.request.build_opener(NoRedirect)
+
+        # 1. 初始 /read?key=... 应 302 指向第 1 章
+        read_url = self._url("/read?" + urllib.parse.urlencode({"key": cat}))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            no_redir_opener.open(read_url)
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertEqual(ctx.exception.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(
+            ctx.exception.headers.get("Location"),
+            "/cache?" + urllib.parse.urlencode({"url": u1}),
+        )
+
+        # 2. 预取第 2 章（sync=0）与 HEAD 请求都不应修改当前进度
+        with urllib.request.urlopen(
+            self._url("/cache?" + urllib.parse.urlencode({"url": u2, "sync": "0"}))
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+        head_req = urllib.request.Request(
+            self._url("/cache?" + urllib.parse.urlencode({"url": u2})), method="HEAD"
+        )
+        with urllib.request.urlopen(head_req) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(self.store.get_book(cat)["chapter_url"], u1)
+
+        # 3. 正常打开 /cache?url=第2章 应自动把数据库进度更新到第 2 章
+        with urllib.request.urlopen(
+            self._url("/cache?" + urllib.parse.urlencode({"url": u2}))
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode("utf-8")
+            self.assertIn("离线 2/3 章", body)
+        book_now = self.store.get_book(cat)
+        self.assertEqual(book_now["chapter_url"], u2)
+        self.assertEqual(book_now["chapter_title"], "第2章 进阶")
+
+        # 4. 此时 /read?key=... 应 302 指向第 2 章
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            no_redir_opener.open(read_url)
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertEqual(
+            ctx.exception.headers.get("Location"),
+            "/cache?" + urllib.parse.urlencode({"url": u2}),
+        )
+
+        # 5. /api/cache?url=第3章&sync=0 预取不改进度，正式请求则更新到第 3 章
+        with urllib.request.urlopen(
+            self._url("/api/cache?" + urllib.parse.urlencode({"url": u3, "sync": "0"}))
+        ) as resp:
+            api_pre = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(api_pre["ok"])
+            self.assertEqual(api_pre["chapter_title"], "第3章 高潮")
+            self.assertEqual(api_pre["prev_cached_url"], u2)
+            self.assertEqual(api_pre["next_cached_url"], "")
+            self.assertEqual(api_pre["chapter_index"], 3)
+            self.assertEqual(api_pre["total_cached"], 3)
+        self.assertEqual(self.store.get_book(cat)["chapter_url"], u2)
+
+        with urllib.request.urlopen(
+            self._url("/api/cache?" + urllib.parse.urlencode({"url": u3}))
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(self.store.get_book(cat)["chapter_url"], u3)
+
+        # 6. POST /api/progress 显式同步进度回第 1 章（用于命中预取缓存切章场景）
+        prog_req = urllib.request.Request(
+            self._url("/api/progress"),
+            data=json.dumps(
+                {
+                    "book_key": cat,
+                    "chapter_title": "第1章 起点",
+                    "chapter_url": u1,
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(prog_req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+        self.assertEqual(self.store.get_book(cat)["chapter_url"], u1)
+
+        # 7. 无缓存书籍访问 /read?key=... 应 302 跳转原站 URL；不存在书籍返回 404
+        uncached_cat = "https://www.69shuba.com/book/666/"
+        uncached_ch = "https://www.69shuba.com/txt/666/1"
+        self.store.upsert_progress(
+            book_title="纯书签书",
+            chapter_title="第1章",
+            chapter_url=uncached_ch,
+            catalog_url=uncached_cat,
+            site_name="69书吧",
+            content_text="",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            no_redir_opener.open(
+                self._url("/read?" + urllib.parse.urlencode({"key": uncached_cat}))
+            )
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertEqual(ctx.exception.headers.get("Location"), uncached_ch)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(self._url("/read?key=not_exist"))
+        self.assertEqual(ctx.exception.code, 404)
 
 
 if __name__ == "__main__":

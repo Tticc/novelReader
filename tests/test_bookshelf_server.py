@@ -142,7 +142,11 @@ class BookshelfServerTest(unittest.TestCase):
         with urllib.request.urlopen(self._url("/api/books")) as resp:
             self.assertEqual(json.loads(resp.read().decode("utf-8"))["books"][0]["pinned"], 1)
 
-        # 5. 脚本下载接口
+        # 5. 脚本下载接口（首页下载按钮不应在普通浏览器强开新标签页）
+        with urllib.request.urlopen(self._url("/")) as resp:
+            home_html = resp.read().decode("utf-8")
+            self.assertIn('href="/script" download="novel-clean-reader.user.js"', home_html)
+            self.assertNotIn('href="/script" target="_blank"', home_html)
         with urllib.request.urlopen(self._url("/script")) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("UserScript", resp.read().decode("utf-8"))

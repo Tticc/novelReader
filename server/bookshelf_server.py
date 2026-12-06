@@ -905,6 +905,11 @@ PWA_STANDALONE_NAV_SCRIPT = """<script>
     }
     if (!isStandalone) return;
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (a.getAttribute('data-pwa-external') === '1') {
+      e.preventDefault();
+      window.open(a.href, '_blank', 'noopener,noreferrer');
+      return;
+    }
     if (a.target === '_blank' || a.hasAttribute('download') || a.getAttribute('data-no-pwa-intercept') === '1') return;
     var href = a.getAttribute('href') || '';
     if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) return;
@@ -1112,7 +1117,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
   <div class="wrap">
     <header>
       <h1>小说书架</h1>
-      <a class="btn" href="/script" target="_blank" rel="noopener noreferrer" data-no-pwa-intercept="1">下载/更新脚本</a>
+      <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
     </header>
     {notice_html}
     <form class="search-bar" method="GET" action="/">

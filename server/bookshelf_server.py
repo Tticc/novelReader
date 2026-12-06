@@ -339,7 +339,12 @@ class BookshelfStore:
                 )
                 self._resequence_book_locked(key)
             self._conn.commit()
-        return {"ok": True, "book_key": key, "updated_at": now}
+            cache_count = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM cached_chapters WHERE book_key = ?", (key,)
+                ).fetchone()[0]
+            )
+        return {"ok": True, "book_key": key, "updated_at": now, "cache_count": cache_count}
 
     def _is_book_complete_locked(self, book_key: str) -> int:
         """判断本书是否已连续囤至末章（仅有 1 个终点 next_url='' 且无任何缺失的 next_url）。"""

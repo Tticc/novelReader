@@ -710,4 +710,36 @@ await (async () => {
   assert.equal(titleOnlyRes.nextUrl, 'https://www.69shuba.com/txt/15188/29635573');
 }
 
-console.log('ALL 9 TEST SUITES PASSED!');
+// 10. 99藏书网移动端（#google_vignette 去尾、避免把站名当书名、自动派生目录 bookKey）
+{
+  const m99Html = `
+  <!DOCTYPE html><html><head>
+    <meta name="client" content="abc">
+    <title>第一章_南明史_九九藏书网</title>
+  </head>
+  <body>
+    <div id="title"><a href="/">九九藏书网</a> &gt; <a href="/book/11078/">南明史</a></div>
+    <div id="content">
+      <h2>第一章</h2>
+      <div>恭城失守使桂林东南面已受到威胁，另一路清军由全州、兴安进攻严关，构成南北合击之势。</div>
+    </div>
+    <div class="page">
+      <a href="/book/11078/399244.html">下一章</a>
+    </div>
+  </body></html>`;
+  const doc = parseHtml(m99Html);
+  const p = NCRCore.matchSiteProfile('https://m.99csw.com/book/11078/399243.html#google_vignette');
+  const res = NCRCore.extractChapterData(
+    doc,
+    'https://m.99csw.com/book/11078/399243.html#google_vignette',
+    p,
+    false
+  );
+  assert.ok(res);
+  assert.equal(res.url, 'https://m.99csw.com/book/11078/399243.html');
+  assert.equal(res.bookTitle, '南明史');
+  assert.equal(res.chapterTitle, '第一章');
+  assert.equal(res.catalogUrl, 'https://m.99csw.com/book/11078/');
+}
+
+console.log('ALL 10 TEST SUITES PASSED!');

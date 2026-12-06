@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.13
+// @version      1.4.14
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -216,8 +216,18 @@
       isChapterUrl(urlObj) {
         return /\/book\/\d+\/\d+\.htm/i.test(urlObj.pathname);
       },
-      titleSelectors: ['#content h2', 'h2', 'h1'],
-      bookTitleSelectors: ['#title a', '.bread a', 'h1'],
+      titleSelectors: ['#content h2', '.chapter h2', '.bookname h1', 'h2', 'h1'],
+      bookTitleSelectors: [
+        'a[href*="/book/"][href$="/"]',
+        'a[href*="/book/"][href$="index.htm"]',
+        'a[href*="/book/"][href$="index.html"]',
+        '#title a:last-of-type',
+        '.bread a:last-of-type',
+        'meta[property="og:novel:book_name"]',
+        '#title a',
+        '.bread a',
+        'h1',
+      ],
       contentSelectors: ['#content'],
       removeInsideContent: [
         'h2',
@@ -233,10 +243,10 @@
       ],
       navSelectors: {
         prev: ['.page a', '#page a', 'a'],
-        catalog: ['.page a', '#page a', 'a'],
+        catalog: ['.page a', '#page a', 'a[href$="/"]', 'a'],
         next: ['.page a', '#page a', 'a'],
       },
-      nonChapterAdSelectors: ['.ad', '.ads', 'iframe'],
+      nonChapterAdSelectors: ['.ad', '.ads', 'ins.adsbygoogle', '.adsbygoogle', '.google-auto-placed', 'iframe'],
       noisePatterns: [/99csw|九九藏书/i],
       preserveImages: false,
       // 99csw 通过页面内嵌脚本对 meta[name="client"] 执行 DOM 重排，
@@ -266,10 +276,12 @@
       },
       titleSelectors: ['.bookname h1', '.content h1', '#nr_title', '.nr_title', 'h1', 'h2'],
       bookTitleSelectors: [
-        '.con_top a:nth-of-type(2)',
-        '.breadcrumb a:last-of-type',
-        '.bread a:last-of-type',
         'meta[property="og:novel:book_name"]',
+        '.con_top a[href*="/book/"]',
+        '.con_top a:nth-of-type(2)',
+        '.breadcrumb a[href*="/book/"]',
+        '.bread a[href*="/book/"]',
+        '.breadcrumb a:last-of-type',
       ],
       contentSelectors: [
         '#content',
@@ -383,7 +395,8 @@
       return '';
     }
     try {
-      return new URL(trimmed, baseUrl).href;
+      const resolved = new URL(trimmed, baseUrl).href;
+      return resolved.replace(/#google_vignette.*$/i, '');
     } catch (_) {
       return '';
     }
@@ -649,15 +662,16 @@
 
   function extractChapterData(doc, urlStr, profile, forceGeneric) {
     if (!doc) return null;
+    const cleanUrlStr = String(urlStr || '').replace(/#google_vignette.*$/i, '');
     if (isCloudflareChallenge(doc)) {
-      return { cfBlocked: true, url: urlStr };
+      return { cfBlocked: true, url: cleanUrlStr };
     }
 
-    const activeProfile = profile || matchSiteProfile(urlStr);
+    const activeProfile = profile || matchSiteProfile(cleanUrlStr);
     let isKnownChapterUrl = false;
     if (activeProfile && typeof activeProfile.isChapterUrl === 'function') {
       try {
-        isKnownChapterUrl = Boolean(activeProfile.isChapterUrl(new URL(urlStr)));
+        isKnownChapterUrl = Boolean(activeProfile.isChapterUrl(new URL(cleanUrlStr)));
       } catch (_) {}
     }
     let contentEl = null;
@@ -701,39 +715,72 @@
       chapterTitle = normalizeText((doc.title || '').split(/[-_|_]/)[0]);
     }
 
-    let bookTitle = activeProfile
-      ? findFirstAttrOrText(doc, activeProfile.bookTitleSelectors)
-      : '';
-    if (bookTitle) {
-      bookTitle = bookTitle.replace(/^《|》$/g, '').trim();
+    const isBadBookTitle = (cand) => {
+      const t = String(cand || '').replace(/^《|》$/g, '').trim();
+      if (!t) return true;
+      if (activeProfile && activeProfile.name && t === activeProfile.name) return true;
+      return /^(首页|主页|返回首页|目录|章节目录|九九藏书|九九藏书网|笔趣阁|69书吧|全本小说网|枫之羁绊)$/.test(
+        t
+      );
+    };
+
+    let bookTitle = '';
+    if (activeProfile && Array.isArray(activeProfile.bookTitleSelectors)) {
+      for (const sel of activeProfile.bookTitleSelectors) {
+        const els = doc.querySelectorAll(sel);
+        for (const el of els) {
+          const val =
+            el.tagName && el.tagName.toLowerCase() === 'meta'
+              ? (el.getAttribute('content') || '').trim()
+              : normalizeText(el.textContent);
+          const cleanedVal = val.replace(/^《|》$/g, '').trim();
+          if (!isBadBookTitle(cleanedVal)) {
+            bookTitle = cleanedVal;
+            break;
+          }
+        }
+        if (bookTitle) break;
+      }
+    }
+    if (!bookTitle && doc.title) {
+      const titleParts = normalizeText(doc.title)
+        .split(/[-_|_]/)
+        .map((s) => s.replace(/^《|》$/g, '').trim())
+        .filter((s) => s && !isBadBookTitle(s));
+      const matchedPart = titleParts.find((s) => s !== chapterTitle);
+      if (matchedPart) bookTitle = matchedPart;
     }
 
     const blocks = extractBlocksFromContainer(clone, {
       preserveImages: Boolean(activeProfile && activeProfile.preserveImages),
       noisePatterns: (activeProfile && activeProfile.noisePatterns) || [],
       chapterTitle,
-      baseUrl: urlStr,
+      baseUrl: cleanUrlStr,
     });
 
     const nav = activeProfile ? activeProfile.navSelectors : {};
     const prevUrlRaw = findNavUrl(
       doc,
       nav.prev || ['a[rel="prev"]', 'a'],
-      urlStr,
+      cleanUrlStr,
       /上一章|上一页|上一篇/,
       'prev'
     );
-    const catalogUrl = findNavUrl(
+    let catalogUrl = findNavUrl(
       doc,
       nav.catalog || ['a[rel="contents"]', 'a'],
-      urlStr,
-      activeProfile && activeProfile.id === 'fengmr' ? null : /目录|章节目录|返回目录|章节列表/,
+      cleanUrlStr,
+      activeProfile && activeProfile.id === 'fengmr' ? null : /目录|章节目录|返回目录|章节列表|书页/,
       'contents'
     );
+    if (!catalogUrl && activeProfile && activeProfile.id === '99csw') {
+      const mCat = /^(https?:\/\/[^/]+\/book\/\d+\/)/i.exec(cleanUrlStr);
+      if (mCat) catalogUrl = mCat[1];
+    }
     const nextUrlRaw = findNavUrl(
       doc,
       nav.next || ['a[rel="next"]', 'a'],
-      urlStr,
+      cleanUrlStr,
       /下一章|下一页|下一篇/,
       'next'
     );
@@ -775,7 +822,7 @@
 
     return {
       cfBlocked: false,
-      url: urlStr,
+      url: cleanUrlStr,
       siteId: activeProfile ? activeProfile.id : 'generic',
       siteName: activeProfile ? activeProfile.name : '通用净读',
       bookTitle,
@@ -1103,9 +1150,42 @@
       el.style.setProperty('display', 'none', 'important');
     }
 
+    function hideOriginalRootNode(el) {
+      if (!el || el.nodeType !== 1) return;
+      if (el === readerHost || el === floatingPill) return;
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag === 'head' || tag === 'body') return;
+      hideOriginalBodyNode(el);
+    }
+
+    function setHostHideStyle(enable) {
+      const styleId = 'ncr-host-hide-style';
+      let st = doc.getElementById(styleId);
+      if (enable) {
+        if (!st) {
+          st = doc.createElement('style');
+          st.id = styleId;
+          st.textContent = [
+            'html, body { padding: 0 !important; margin: 0 !important; }',
+            'html > *:not(head):not(body):not(#ncr-reader-host):not(#ncr-floating-pill),',
+            'body > *:not(#ncr-reader-host):not(#ncr-floating-pill):not(script):not(style):not(link):not(meta):not(form),',
+            'ins.adsbygoogle, .adsbygoogle, .google-auto-placed,',
+            'iframe[id^="aswift_"], iframe[id^="google_ads_iframe"] {',
+            '  display: none !important; visibility: hidden !important; opacity: 0 !important;',
+            '  pointer-events: none !important; width: 0 !important; height: 0 !important; max-height: 0 !important; overflow: hidden !important;',
+            '}',
+          ].join('\n');
+          (doc.head || doc.documentElement).appendChild(st);
+        }
+      } else if (st && st.parentNode) {
+        st.parentNode.removeChild(st);
+      }
+    }
+
     function setRootScrollActive(enable, bgColor) {
       const rootEl = doc.documentElement;
       const bodyEl = doc.body;
+      setHostHideStyle(enable);
       if (enable) {
         if (originalHtmlCssText === null) {
           originalHtmlCssText = rootEl.style.cssText || '';
@@ -1125,6 +1205,8 @@
         rootEl.style.setProperty('background-color', bgColor, 'important');
         rootEl.style.setProperty('background-image', 'none', 'important');
 
+        Array.from(rootEl.children).forEach(hideOriginalRootNode);
+
         if (bodyEl) {
           bodyEl.style.setProperty('margin', '0', 'important');
           bodyEl.style.setProperty('padding', '0', 'important');
@@ -1140,15 +1222,20 @@
           bodyEl.style.setProperty('background-image', 'none', 'important');
 
           Array.from(bodyEl.children).forEach(hideOriginalBodyNode);
-          if (!bodyObserver && typeof win.MutationObserver === 'function') {
-            bodyObserver = new win.MutationObserver((mutations) => {
-              if (!isReaderActive) return;
-              for (const m of mutations) {
-                for (const node of m.addedNodes) {
-                  hideOriginalBodyNode(node);
-                }
+        }
+        if (!bodyObserver && typeof win.MutationObserver === 'function') {
+          bodyObserver = new win.MutationObserver((mutations) => {
+            if (!isReaderActive) return;
+            for (const m of mutations) {
+              if (m.target === rootEl) {
+                for (const node of m.addedNodes) hideOriginalRootNode(node);
+              } else if (bodyEl && m.target === bodyEl) {
+                for (const node of m.addedNodes) hideOriginalBodyNode(node);
               }
-            });
+            }
+          });
+          bodyObserver.observe(rootEl, { childList: true });
+          if (bodyEl) {
             bodyObserver.observe(bodyEl, { childList: true });
           }
         }
@@ -2197,10 +2284,13 @@
           body: JSON.stringify(payload),
         });
         if (!res.ok) throw new Error('HTTP_' + res.status);
-        return true;
+        try {
+          return await res.json();
+        } catch (_) {
+          return { ok: true };
+        }
       }
-      await gmRequestJson('POST', vpsBase + '/api/sync', payload);
-      return true;
+      return await gmRequestJson('POST', vpsBase + '/api/sync', payload);
     }
 
     async function silentSyncChapterToVps(chapter, opts) {
@@ -2209,13 +2299,23 @@
       if (!vpsBase) return false;
       const payload = buildSyncPayload(chapter, opts);
       try {
-        await runWithRetry(() => trySilentPost(vpsBase, payload), {
+        const syncRes = await runWithRetry(() => trySilentPost(vpsBase, payload), {
           maxRetries: RETRY_MAX,
           delayMs: RETRY_DELAY_MS,
           shouldAbort: opts && opts.shouldAbort,
           onRetry: opts && opts.onRetry,
         });
         syncedUrlsThisSession.add(chapter.url);
+        const curBookKey = getBookKey(chapter);
+        if (curBookKey) {
+          if (syncRes && typeof syncRes.cache_count === 'number') {
+            bookCachedCountMap.set(curBookKey, syncRes.cache_count);
+          } else {
+            const prev = Number(bookCachedCountMap.get(curBookKey) || 0);
+            bookCachedCountMap.set(curBookKey, Math.max(1, prev));
+          }
+          updateAutoSyncUI();
+        }
         if (opts && opts.showSuccessToast !== false) {
           showToast(opts.isAuto ? '已自动同步到 VPS 书架' : '已同步到 VPS 书架');
         }
@@ -2781,7 +2881,11 @@
             updateAutoSyncUI();
             const title = currentChapter.bookTitle || currentChapter.siteName || '本书';
             if (nextVal) {
-              showToast('已开启《' + title + '》自动存');
+              showToast(
+                currentChapter.disableSpaSwap
+                  ? '已开启《' + title + '》自动存（边看边自动存当前章）'
+                  : '已开启《' + title + '》自动存'
+              );
               (async () => {
                 let ok = syncedUrlsThisSession.has(currentChapter.url);
                 if (!ok) {

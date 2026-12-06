@@ -593,6 +593,67 @@ class BookshelfServerTest(unittest.TestCase):
         with urllib.request.urlopen(self._url("/book?" + urllib.parse.urlencode({"key": cat}))) as resp:
             self.assertIn("1.3 万字", resp.read().decode("utf-8"))
 
+    def test_cf_token_url_canonicalization_and_preface_ordering(self):
+        self.assertEqual(bs.extract_chapter_number("我与明史（代自序）"), 0.0)
+        self.assertEqual(bs.extract_chapter_number("原版序论"), 0.0)
+        self.assertEqual(bs.extract_chapter_number("凡例"), 0.0)
+        self.assertLess(bs.extract_chapter_number("我与明史（代自序）"), bs.extract_chapter_number("第一章"))
+        self.assertEqual(bs.extract_chapter_number("引用书目"), float("inf"))
+
+        cat = "https://m.99csw.com/book/11078/"
+        # 先写入序章和第一章，再模拟带 __cf_chl_rt_tk 的第二十章分身链接与干净链接同时入库
+        self.store.upsert_progress(
+            book_title="南明史",
+            chapter_title="我与明史（代自序）",
+            chapter_url="https://m.99csw.com/book/11078/399243.html",
+            catalog_url=cat,
+            site_name="九九藏书网",
+            content_text="序言正文",
+            prev_url="",
+            next_url="https://m.99csw.com/book/11078/399244.html",
+        )
+        self.store.upsert_progress(
+            book_title="南明史",
+            chapter_title="第一章",
+            chapter_url="https://m.99csw.com/book/11078/399244.html",
+            catalog_url=cat,
+            site_name="九九藏书网",
+            content_text="第一章正文",
+            prev_url="https://m.99csw.com/book/11078/399243.html",
+            next_url="https://m.99csw.com/book/11078/399334.html",
+            cache_only=True,
+        )
+        self.store.upsert_progress(
+            book_title="南明史",
+            chapter_title="第二十章",
+            chapter_url="https://m.99csw.com/book/11078/399334.html?__cf_chl_rt_tk=token_123",
+            catalog_url=cat,
+            site_name="九九藏书网",
+            content_text="第二十章正文",
+            prev_url="https://m.99csw.com/book/11078/399244.html",
+            next_url="",
+            cache_only=True,
+        )
+        self.store.upsert_progress(
+            book_title="南明史",
+            chapter_title="第二十章",
+            chapter_url="https://m.99csw.com/book/11078/399334.html",
+            catalog_url=cat,
+            site_name="九九藏书网",
+            content_text="第二十章正文",
+            prev_url="https://m.99csw.com/book/11078/399244.html",
+            next_url="",
+            cache_only=True,
+        )
+
+        ordered = self.store.list_cached_chapters(cat, desc=False)
+        self.assertEqual(len(ordered), 3)
+        self.assertEqual(
+            [c["chapter_title"] for c in ordered],
+            ["我与明史（代自序）", "第一章", "第二十章"],
+        )
+        self.assertEqual(ordered[-1]["chapter_url"], "https://m.99csw.com/book/11078/399334.html")
+
 
 if __name__ == "__main__":
     unittest.main()

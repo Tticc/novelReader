@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.17
+// @version      1.4.18
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊、稷下书院 rules 及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -442,6 +442,28 @@
     return null;
   }
 
+  function canonicalizeChapterUrl(urlStr) {
+    const raw = String(urlStr || '').trim();
+    if (!raw) return '';
+    try {
+      const u = new URL(raw);
+      [
+        '__cf_chl_rt_tk',
+        '__cf_chl_f_tk',
+        '__cf_chl_jschl_tk__',
+        '__cf_chl_captcha_tk__',
+        '__cf_chl_managed_tk__',
+        '__cf_chl_tk',
+      ].forEach((p) => u.searchParams.delete(p));
+      if (u.hash && /^#google_vignette/i.test(u.hash)) {
+        u.hash = '';
+      }
+      return u.href;
+    } catch (_) {
+      return raw.replace(/#google_vignette.*$/i, '');
+    }
+  }
+
   function resolveHref(href, baseUrl) {
     if (!href) return '';
     const trimmed = String(href).trim();
@@ -454,8 +476,7 @@
       return '';
     }
     try {
-      const resolved = new URL(trimmed, baseUrl).href;
-      return resolved.replace(/#google_vignette.*$/i, '');
+      return canonicalizeChapterUrl(new URL(trimmed, baseUrl).href);
     } catch (_) {
       return '';
     }
@@ -788,7 +809,7 @@
 
   function extractChapterData(doc, urlStr, profile, forceGeneric, options) {
     if (!doc) return null;
-    const cleanUrlStr = String(urlStr || '').replace(/#google_vignette.*$/i, '');
+    const cleanUrlStr = canonicalizeChapterUrl(urlStr);
     if (isCloudflareChallenge(doc)) {
       return { cfBlocked: true, url: cleanUrlStr };
     }
@@ -2247,7 +2268,7 @@
     }
 
     async function fetchAndParseUrl(targetUrl, fetchOpts) {
-      const cleanTarget = String(targetUrl || '').replace(/#google_vignette.*$/i, '');
+      const cleanTarget = canonicalizeChapterUrl(targetUrl);
       if (chapterCache.has(cleanTarget)) {
         return chapterCache.get(cleanTarget);
       }
@@ -3360,6 +3381,7 @@
     THEMES,
     DEFAULT_SETTINGS,
     matchSiteProfile,
+    canonicalizeChapterUrl,
     resolveHref,
     normalizeText,
     stripLeadingIndent,

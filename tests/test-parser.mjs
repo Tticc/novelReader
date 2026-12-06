@@ -876,4 +876,16 @@ await (async () => {
   assert.equal(res.disableSpaSwap, false);
 }
 
-console.log('ALL 13 TEST SUITES PASSED!');
+// 14. Cloudflare 验证参数与 Google 锚点 URL 规范化（防止分身章节乱序）
+{
+  const dirty =
+    'https://m.99csw.com/book/11078/399334.html?__cf_chl_rt_tk=abc123&__cf_chl_f_tk=xyz#google_vignette';
+  const clean = NCRCore.canonicalizeChapterUrl(dirty);
+  assert.equal(clean, 'https://m.99csw.com/book/11078/399334.html');
+  assert.equal(
+    NCRCore.canonicalizeChapterUrl('https://example.com/read?id=42&__cf_chl_tk=zzz'),
+    'https://example.com/read?id=42'
+  );
+}
+
+console.log('ALL 14 TEST SUITES PASSED!');

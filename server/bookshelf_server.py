@@ -28,6 +28,37 @@ DEFAULT_SCRIPT_PATH = os.environ.get(
 )
 
 
+_CF_QUERY_PARAMS = {
+    "__cf_chl_rt_tk",
+    "__cf_chl_f_tk",
+    "__cf_chl_jschl_tk__",
+    "__cf_chl_captcha_tk__",
+    "__cf_chl_managed_tk__",
+    "__cf_chl_tk",
+}
+
+
+def canonicalize_chapter_url(url: str) -> str:
+    """剥离 Cloudflare 临时验证参数与 Google 插屏锚点，防止生成重复分身章节。"""
+    s = (url or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(s)
+        if parsed.query:
+            pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            kept = [(k, v) for (k, v) in pairs if k not in _CF_QUERY_PARAMS]
+            new_query = urllib.parse.urlencode(kept, doseq=True)
+        else:
+            new_query = ""
+        frag = "" if parsed.fragment.lower().startswith("google_vignette") else parsed.fragment
+        return urllib.parse.urlunparse(
+            (parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, frag)
+        )
+    except Exception:
+        return s
+
+
 def is_safe_http_url(url: str) -> bool:
     if not url:
         return False
@@ -85,6 +116,11 @@ def extract_chapter_number(title: str) -> float:
     m2 = re.match(r"^\s*([0-9]+)(?:[\.、\s：:-]|$)", t)
     if m2:
         return float(int(m2.group(1)))
+    if re.search(
+        r"(?:^|[\s（(\[【])(?:序)(?:$|[\s）)\]】])|(?:代自序|自序|序言|序章|序论|前言|引言|引子|楔子|导言|凡例|内容简介|内容提要)",
+        t,
+    ):
+        return 0.0
     return float("inf")
 
 
@@ -251,10 +287,10 @@ class BookshelfStore:
     ) -> dict:
         if not is_safe_http_url(chapter_url):
             raise ValueError("invalid chapter_url")
-        safe_url = chapter_url.strip()
-        safe_catalog = catalog_url.strip() if is_safe_http_url(catalog_url) else ""
-        safe_prev = prev_url.strip() if is_safe_http_url(prev_url) else ""
-        safe_next = next_url.strip() if is_safe_http_url(next_url) else ""
+        safe_url = canonicalize_chapter_url(chapter_url)
+        safe_catalog = canonicalize_chapter_url(catalog_url) if is_safe_http_url(catalog_url) else ""
+        safe_prev = canonicalize_chapter_url(prev_url) if is_safe_http_url(prev_url) else ""
+        safe_next = canonicalize_chapter_url(next_url) if is_safe_http_url(next_url) else ""
         clean_book = (book_title or "").strip() or "未命名书籍"
         clean_ch = (chapter_title or "").strip() or safe_url
         clean_site = (site_name or "").strip()
@@ -590,7 +626,7 @@ class BookshelfStore:
         """离线阅读翻页时同步更新本书在书架中的最新阅读进度。"""
         if not book_key or not is_safe_http_url(chapter_url):
             return False
-        safe_url = chapter_url.strip()
+        safe_url = canonicalize_chapter_url(chapter_url)
         clean_title = (chapter_title or "").strip() or safe_url
         now = int(time.time())
         with self._lock:

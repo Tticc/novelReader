@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.10
+// @version      1.4.11
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -627,13 +627,22 @@
     }
 
     const activeProfile = profile || matchSiteProfile(urlStr);
+    let isKnownChapterUrl = false;
+    if (activeProfile && typeof activeProfile.isChapterUrl === 'function') {
+      try {
+        isKnownChapterUrl = Boolean(activeProfile.isChapterUrl(new URL(urlStr)));
+      } catch (_) {}
+    }
     let contentEl = null;
+    let matchedByProfileSelector = false;
 
     if (activeProfile && Array.isArray(activeProfile.contentSelectors)) {
+      const minRawLen = isKnownChapterUrl ? 4 : 30;
       for (const sel of activeProfile.contentSelectors) {
         const el = doc.querySelector(sel);
-        if (el && normalizeText(el.textContent).length > 30) {
+        if (el && normalizeText(el.textContent).length > minRawLen) {
           contentEl = el;
+          matchedByProfileSelector = true;
           break;
         }
       }
@@ -679,14 +688,6 @@
       baseUrl: urlStr,
     });
 
-    const totalTextLen = blocks.reduce(
-      (sum, b) => sum + (b.type === 'text' ? b.text.length : 0),
-      0
-    );
-    if (totalTextLen < 20 && blocks.every((b) => b.type !== 'image')) {
-      return null;
-    }
-
     const nav = activeProfile ? activeProfile.navSelectors : {};
     const prevUrlRaw = findNavUrl(
       doc,
@@ -721,6 +722,27 @@
 
     const prevUrl = isNavChapterCandidate(prevUrlRaw, catalogUrl) ? prevUrlRaw : '';
     const nextUrl = isNavChapterCandidate(nextUrlRaw, catalogUrl) ? nextUrlRaw : '';
+
+    let totalTextLen = blocks.reduce(
+      (sum, b) => sum + (b.type === 'text' ? b.text.length : 0),
+      0
+    );
+    const hasImages = blocks.some((b) => b.type === 'image');
+    // 已知站点明确章节页（如“月底请假条：请假一天。”）即使正文不足 20 字也应保留，防止阻断后续囤章链路
+    if (
+      matchedByProfileSelector &&
+      isKnownChapterUrl &&
+      !hasImages &&
+      totalTextLen === 0 &&
+      (nextUrl || prevUrl)
+    ) {
+      blocks.push({ type: 'text', text: chapterTitle || '（本章暂无正文内容）' });
+      totalTextLen = blocks[0].text.length;
+    }
+    const minContentLen = matchedByProfileSelector && isKnownChapterUrl ? 1 : 20;
+    if (totalTextLen < minContentLen && !hasImages) {
+      return null;
+    }
 
     const hasMetaClient = Boolean(doc.querySelector('meta[name="client"]'));
 
@@ -2365,8 +2387,11 @@
             if (err && err.result && err.result.cfBlocked) {
               data = err.result;
             } else {
+              const reason = err && err.message ? err.message : 'NET_ERR';
               showToast(
-                '抓取中断（已重试 ' +
+                '抓取中断（' +
+                  reason +
+                  '，已重试 ' +
                   RETRY_MAX +
                   ' 次），已缓存 ' +
                   crawlJob.done +

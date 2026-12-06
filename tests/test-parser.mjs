@@ -588,4 +588,57 @@ await (async () => {
   assert.equal(abortCalls, 1);
 })();
 
-console.log('ALL 8 TEST SUITES PASSED!');
+// 9. 超短章节 / 作者请假条解析测试（如“月底请假条：请假一天。”）
+{
+  const leaveHtml = `
+  <!DOCTYPE html><html><head><title>月底请假条-巫师之旅-69书吧</title></head>
+  <body>
+    <div class="bread"><a href="/book/15188/">巫师之旅</a></div>
+    <div class="txtnav">
+      <h1 class="hide720">月底请假条</h1>
+      <div class="txtinfo hide720"><span>2022-07-22</span> <span>作者：一行白鹭上青天</span></div>
+      月底请假条<br><br>请假一天。<br><br>(本章完)
+      <div class="page1">
+        <a href="/txt/15188/29635571">上一章</a>
+        <a href="/book/15188/">目录</a>
+        <a href="/txt/15188/29635573">下一章</a>
+      </div>
+    </div>
+  </body></html>`;
+  const leaveDoc = parseHtml(leaveHtml);
+  const leaveRes = NCRCore.extractChapterData(
+    leaveDoc,
+    'https://www.69shuba.com/txt/15188/29635572',
+    null,
+    true
+  );
+  assert.ok(leaveRes, '月底请假条等超短章节不应被丢弃为 null');
+  assert.equal(leaveRes.chapterTitle, '月底请假条');
+  assert.deepEqual(leaveRes.blocks, [{ type: 'text', text: '请假一天。' }]);
+  assert.equal(leaveRes.nextUrl, 'https://www.69shuba.com/txt/15188/29635573');
+
+  // 即使正文剔除噪音后只剩标题，只要有上下章链接也应保留，不能阻断后续囤章
+  const titleOnlyHtml = `
+  <!DOCTYPE html><html><head><title>请假条-巫师之旅-69书吧</title></head>
+  <body>
+    <div class="txtnav">
+      <h1 class="hide720">请假条</h1>
+      <br>(本章完)
+      <div class="page1">
+        <a href="/txt/15188/29635571">上一章</a>
+        <a href="/txt/15188/29635573">下一章</a>
+      </div>
+    </div>
+  </body></html>`;
+  const titleOnlyRes = NCRCore.extractChapterData(
+    parseHtml(titleOnlyHtml),
+    'https://www.69shuba.com/txt/15188/29635572',
+    null,
+    true
+  );
+  assert.ok(titleOnlyRes);
+  assert.deepEqual(titleOnlyRes.blocks, [{ type: 'text', text: '请假条' }]);
+  assert.equal(titleOnlyRes.nextUrl, 'https://www.69shuba.com/txt/15188/29635573');
+}
+
+console.log('ALL 9 TEST SUITES PASSED!');

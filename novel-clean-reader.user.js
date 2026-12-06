@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.11
+// @version      1.4.12
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -11,8 +11,11 @@
 // @match        *://*.quanben.io/*
 // @match        *://*.99csw.com/*
 // @match        *://*.biquge.tw/*
+// @match        *://biquge.tw/*
 // @match        *://*.fengmr.com/*
-// @run-at       document-idle
+// @run-at       document-end
+// @inject-into  content
+// @noframes
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @connect      100.73.31.5
@@ -246,25 +249,44 @@
       name: '笔趣阁',
       hosts: ['biquge.tw'],
       isChapterUrl(urlObj, doc) {
-        if (doc && !doc.querySelector('#content, #chaptercontent, .showtxt')) {
+        if (
+          doc &&
+          !doc.querySelector(
+            '#content, #chaptercontent, .showtxt, #nr, #nr1, #txt, .txt, .read-content'
+          )
+        ) {
           return false;
         }
         return (
-          /\/book\/\d+\/\d+\.html$/i.test(urlObj.pathname) ||
-          /^\/(?!book\/|sort\/|top\/|author\/)[^/]+\/\d+\.html$/i.test(urlObj.pathname)
+          /\/book\/\d+\/\d+(?:_\d+)?\.html$/i.test(urlObj.pathname) ||
+          /^\/(?!book\/|sort\/|top\/|author\/)[^/]+\/\d+(?:_\d+)?\.html$/i.test(
+            urlObj.pathname
+          )
         );
       },
-      titleSelectors: ['.bookname h1', '.content h1', 'h1'],
+      titleSelectors: ['.bookname h1', '.content h1', '#nr_title', '.nr_title', 'h1', 'h2'],
       bookTitleSelectors: [
         '.con_top a:nth-of-type(2)',
         '.breadcrumb a:last-of-type',
+        '.bread a:last-of-type',
         'meta[property="og:novel:book_name"]',
       ],
-      contentSelectors: ['#content', '#chaptercontent', '.showtxt'],
+      contentSelectors: [
+        '#content',
+        '#chaptercontent',
+        '.showtxt',
+        '#nr',
+        '#nr1',
+        '#txt',
+        '.txt',
+        '.read-content',
+      ],
       removeInsideContent: [
         '.bottem',
         '.bottem1',
         '.bottem2',
+        '.nr_page',
+        '.readpage',
         '.ads',
         '.ad',
         '#ad',
@@ -276,9 +298,9 @@
         'div[style*="display: none"]',
       ],
       navSelectors: {
-        prev: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', 'a'],
-        catalog: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', 'a'],
-        next: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', 'a'],
+        prev: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', '.nr_page a', '.readpage a', 'table a', 'a'],
+        catalog: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', '.nr_page a', '.readpage a', 'table a', 'a'],
+        next: ['.bottem a', '.bottem1 a', '.bottem2 a', '.page_chapter a', '.nr_page a', '.readpage a', 'table a', 'a'],
       },
       nonChapterAdSelectors: ['.ads', '.ad', '#ad', 'iframe'],
       noisePatterns: [/biquge\.tw|笔趣阁/i],
@@ -2937,19 +2959,33 @@
 
     // 启动判定
     function start() {
-      if (profile && profile.isChapterUrl(urlObj, doc)) {
+      const urlMatchedChapter =
+        profile && typeof profile.isChapterUrl === 'function'
+          ? profile.isChapterUrl(urlObj, doc)
+          : false;
+      const fallbackUrlLooksChapter =
+        profile &&
+        profile.id === 'biquge' &&
+        /\/book\/\d+\/\d+(?:_\d+)?\.html$/i.test(urlObj.pathname);
+
+      if (urlMatchedChapter || fallbackUrlLooksChapter) {
         if (isAutoDisabledForHost()) {
           cleanNonChapterAds();
           ensureFloatingPill();
           return;
         }
-        const extracted = extractChapterData(doc, currentUrl, profile, false);
+        const extracted = extractChapterData(
+          doc,
+          currentUrl,
+          profile,
+          !urlMatchedChapter && fallbackUrlLooksChapter
+        );
         if (extracted && !extracted.cfBlocked) {
           renderChapter(extracted, { pushState: false });
         } else {
-          // 某些站点（如 99csw）onload 延迟填充内容，稍微重试一次
+          // 某些站点（如 99csw / 动态模板）onload 延迟填充内容，稍微重试一次并允许兜底解析
           setTimeout(() => {
-            const retryData = extractChapterData(doc, currentUrl, profile, false);
+            const retryData = extractChapterData(doc, currentUrl, profile, true);
             if (retryData && !retryData.cfBlocked) {
               renderChapter(retryData, { pushState: false });
             } else {
@@ -2965,7 +3001,21 @@
       }
     }
 
-    start();
+    function safeStart() {
+      try {
+        start();
+      } catch (_) {
+        try {
+          ensureFloatingPill();
+        } catch (__) {}
+      }
+    }
+
+    if (doc.readyState === 'loading') {
+      doc.addEventListener('DOMContentLoaded', safeStart, { once: true });
+    } else {
+      safeStart();
+    }
   }
 
   const NCRCore = {

@@ -445,6 +445,33 @@ function parseHtml(html) {
   );
   assert.equal(res.catalogUrl, 'https://www.biquge.tw/book/555/');
   assert.equal(res.nextUrl, 'https://www.biquge.tw/book/555/3.html');
+
+  // 4b. 笔趣阁移动/响应式模板（#nr + 表格导航 + 分页后缀 _2.html）
+  const mobileHtml = `
+  <!DOCTYPE html><html><head><title>三体I 第一章 科学边界（1 / 1）</title></head>
+  <body>
+    <h1 class="nr_title">三体I 第一章 科学边界（1 / 1）</h1>
+    <table><tr><td><a href="/book/260853/75978085.html">上一章</a></td><td><a href="/book/260853/">目录</a></td><td><a href="/book/260853/75978086_2.html">下一章</a></td></tr></table>
+    <div id="nr">
+      <p>汪淼觉得，来找他的这四个人是一个奇怪的组合：两名警察和两名军人。</p>
+      <p>汪淼第一眼就对来找他的警察没有好感，其实那名穿警服的年轻人还行。</p>
+    </div>
+  </body></html>`;
+  const mDoc = parseHtml(mobileHtml);
+  assert.equal(
+    biqugeProfile.isChapterUrl(new URL('https://www.biquge.tw/book/260853/75978086_2.html'), mDoc),
+    true
+  );
+  const mRes = NCRCore.extractChapterData(
+    mDoc,
+    'https://www.biquge.tw/book/260853/75978086.html',
+    biqugeProfile,
+    true
+  );
+  assert.ok(mRes);
+  assert.equal(mRes.blocks.length, 2);
+  assert.equal(mRes.catalogUrl, 'https://www.biquge.tw/book/260853/');
+  assert.equal(mRes.nextUrl, 'https://www.biquge.tw/book/260853/75978086_2.html');
 }
 
 // 5. 枫之羁绊 (fengmr.com) 保留配图、清除广告与分享模板

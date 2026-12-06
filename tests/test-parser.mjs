@@ -742,4 +742,47 @@ await (async () => {
   assert.equal(res.catalogUrl, 'https://m.99csw.com/book/11078/');
 }
 
-console.log('ALL 10 TEST SUITES PASSED!');
+// 11. 99藏书网 meta[name="client"] 乱序正文解扰与后台连囤解锁测试
+{
+  const clientB64 = Buffer.from('4A%0B%8C%2D%1E%10', 'ascii').toString('base64');
+  const scrambledHtml = `
+  <!DOCTYPE html><html><head>
+    <meta name="client" content="${clientB64}">
+    <title>自序_南明史_九九藏书网</title>
+  </head>
+  <body>
+    <div id="title"><a href="/">九九藏书网</a> &gt; <a href="/book/11078/">南明史</a></div>
+    <h1>南明史</h1>
+    <div id="content">
+      <div class="chapter">卷一</div>
+      <div>五、第五段</div>
+      <div>一、第一段</div>
+      <div>六、第六段</div>
+      <div>三、第三段</div>
+      <div>二、第二段</div>
+      <div>四、第四段</div>
+    </div>
+    <div class="page">
+      <a href="/book/11078/399246.html">下一章</a>
+    </div>
+  </body></html>`;
+  const doc = parseHtml(scrambledHtml);
+  const p = NCRCore.matchSiteProfile('https://m.99csw.com/book/11078/399245.html');
+  const res = NCRCore.extractChapterData(
+    doc,
+    'https://m.99csw.com/book/11078/399245.html',
+    p,
+    true,
+    { allowDeScramble99csw: true }
+  );
+  assert.ok(res);
+  assert.equal(res.bookTitle, '南明史');
+  assert.equal(res.chapterTitle, '自序');
+  assert.equal(res.disableSpaSwap, false, '成功解扰 meta[name=client] 后应解锁自动后台囤章');
+  assert.deepEqual(
+    res.blocks.map((b) => b.text),
+    ['一、第一段', '二、第二段', '三、第三段', '四、第四段', '五、第五段', '六、第六段']
+  );
+}
+
+console.log('ALL 11 TEST SUITES PASSED!');

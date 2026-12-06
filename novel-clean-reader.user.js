@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.14
+// @version      1.4.15
 // @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
@@ -216,7 +216,7 @@
       isChapterUrl(urlObj) {
         return /\/book\/\d+\/\d+\.htm/i.test(urlObj.pathname);
       },
-      titleSelectors: ['#content h2', '.chapter h2', '.bookname h1', 'h2', 'h1'],
+      titleSelectors: ['#content h2', '.chapter h2', '#title h2', 'h2'],
       bookTitleSelectors: [
         'a[href*="/book/"][href$="/"]',
         'a[href*="/book/"][href$="index.htm"]',
@@ -660,7 +660,74 @@
     return blocks;
   }
 
-  function extractChapterData(doc, urlStr, profile, forceGeneric) {
+  function decodeBase64Latin1(b64) {
+    const clean = String(b64 || '').trim();
+    if (!clean) return '';
+    if (typeof atob === 'function') {
+      return atob(clean);
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(clean, 'base64').toString('latin1');
+    }
+    return '';
+  }
+
+  /**
+   * 还原 99csw 基于 meta[name="client"] 的段落乱序（必须作用于尚未执行原站重排的原始 HTML DOM）。
+   */
+  function deScramble99cswClone(doc, clone) {
+    if (!doc || !clone) return false;
+    const meta = doc.querySelector('meta[name="client"]');
+    const b64 = meta ? meta.getAttribute('content') : '';
+    if (!b64) return false;
+    let decoded = '';
+    try {
+      decoded = decodeBase64Latin1(b64);
+    } catch (_) {
+      return false;
+    }
+    if (!decoded) return false;
+    const parts = decoded.split(/[A-Z]+%/);
+    const indices = [];
+    for (const part of parts) {
+      if (!/^\d+$/.test(part.trim())) return false;
+      indices.push(parseInt(part.trim(), 10));
+    }
+    if (!indices.length) return false;
+
+    const divChildren = Array.from(clone.childNodes || []).filter(
+      (n) => n && n.nodeType === 1 && String(n.tagName || '').toLowerCase() === 'div'
+    );
+    if (divChildren.length !== indices.length) return false;
+
+    const ordered = new Array(indices.length);
+    let j = 0;
+    for (let i = 0; i < indices.length; i++) {
+      const val = indices[i];
+      let targetIdx;
+      if (val < 3) {
+        targetIdx = val;
+        j += 1;
+      } else {
+        targetIdx = val - j;
+        j += 2;
+      }
+      if (targetIdx < 0 || targetIdx >= indices.length || ordered[targetIdx]) {
+        return false;
+      }
+      ordered[targetIdx] = divChildren[i];
+    }
+
+    for (const node of divChildren) {
+      clone.removeChild(node);
+    }
+    for (const node of ordered) {
+      clone.appendChild(node);
+    }
+    return true;
+  }
+
+  function extractChapterData(doc, urlStr, profile, forceGeneric, options) {
     if (!doc) return null;
     const cleanUrlStr = String(urlStr || '').replace(/#google_vignette.*$/i, '');
     if (isCloudflareChallenge(doc)) {
@@ -707,6 +774,18 @@
       }
     }
 
+    const hasMetaClient = Boolean(doc.querySelector('meta[name="client"]'));
+    let descrambled99 = false;
+    if (
+      activeProfile &&
+      activeProfile.id === '99csw' &&
+      hasMetaClient &&
+      options &&
+      options.allowDeScramble99csw
+    ) {
+      descrambled99 = deScramble99cswClone(doc, clone);
+    }
+
     let chapterTitle = activeProfile
       ? findFirstAttrOrText(doc, activeProfile.titleSelectors)
       : findFirstAttrOrText(doc, ['h1', '.headline', '.bookname h1', 'h2']);
@@ -749,6 +828,13 @@
         .filter((s) => s && !isBadBookTitle(s));
       const matchedPart = titleParts.find((s) => s !== chapterTitle);
       if (matchedPart) bookTitle = matchedPart;
+    }
+    if (bookTitle && chapterTitle === bookTitle && doc.title) {
+      const chParts = normalizeText(doc.title)
+        .split(/[-_|_]/)
+        .map((s) => s.replace(/^《|》$/g, '').trim())
+        .filter((s) => s && !isBadBookTitle(s) && s !== bookTitle);
+      if (chParts.length > 0) chapterTitle = chParts[0];
     }
 
     const blocks = extractBlocksFromContainer(clone, {
@@ -818,8 +904,6 @@
       return null;
     }
 
-    const hasMetaClient = Boolean(doc.querySelector('meta[name="client"]'));
-
     return {
       cfBlocked: false,
       url: cleanUrlStr,
@@ -832,7 +916,7 @@
       catalogUrl,
       nextUrl,
       disableSpaSwap: Boolean(
-        activeProfile && activeProfile.disableSpaSwap && hasMetaClient
+        activeProfile && activeProfile.disableSpaSwap && hasMetaClient && !descrambled99
       ),
     };
   }
@@ -2065,24 +2149,26 @@
       }
     }
 
-    async function fetchAndParseUrl(targetUrl) {
-      if (chapterCache.has(targetUrl)) {
-        return chapterCache.get(targetUrl);
+    async function fetchAndParseUrl(targetUrl, fetchOpts) {
+      const cleanTarget = String(targetUrl || '').replace(/#google_vignette.*$/i, '');
+      if (chapterCache.has(cleanTarget)) {
+        return chapterCache.get(cleanTarget);
       }
-      const targetProfile = matchSiteProfile(targetUrl) || profile;
+      const targetProfile = matchSiteProfile(cleanTarget) || profile;
       const fallbackCs =
         (targetProfile && targetProfile.defaultCharset) ||
         doc.characterSet ||
         'utf-8';
 
-      const res = await win.fetch(targetUrl, {
+      const res = await win.fetch(cleanTarget, {
         credentials: 'same-origin',
+        cache: (fetchOpts && fetchOpts.cache) || 'default',
         headers: {
           Accept: 'text/html,application/xhtml+xml',
         },
       });
       if (res.status === 403 || res.status === 429 || res.status === 503) {
-        return { cfBlocked: true, status: res.status, url: targetUrl };
+        return { cfBlocked: true, status: res.status, url: cleanTarget };
       }
       if (!res.ok) {
         throw new Error('HTTP_' + res.status);
@@ -2094,7 +2180,9 @@
         fallbackCs
       );
       const parsedDoc = new win.DOMParser().parseFromString(html, 'text/html');
-      const data = extractChapterData(parsedDoc, targetUrl, targetProfile, true);
+      const data = extractChapterData(parsedDoc, cleanTarget, targetProfile, true, {
+        allowDeScramble99csw: true,
+      });
       if (data && !data.cfBlocked) {
         if (chapterCache.size >= 8) {
           const oldestKey = chapterCache.keys().next().value;
@@ -2102,7 +2190,7 @@
             chapterCache.delete(oldestKey);
           }
         }
-        chapterCache.set(targetUrl, data);
+        chapterCache.set(cleanTarget, data);
       }
       return data;
     }
@@ -3095,6 +3183,35 @@
         if (isAutoDisabledForHost()) {
           cleanNonChapterAds();
           ensureFloatingPill();
+          return;
+        }
+        // 99csw 乱序站点优先从缓存/原始 HTML 拉取未经页面脚本半截改动的 DOM，自行完成精确解扰以启用全自动连囤
+        if (
+          profile &&
+          profile.id === '99csw' &&
+          doc.querySelector('meta[name="client"]')
+        ) {
+          fetchAndParseUrl(currentUrl, { cache: 'force-cache' })
+            .then((rawChapter) => {
+              if (rawChapter && !rawChapter.cfBlocked) {
+                renderChapter(rawChapter, { pushState: false });
+              } else {
+                const fallbackData = extractChapterData(doc, currentUrl, profile, false);
+                if (fallbackData && !fallbackData.cfBlocked) {
+                  renderChapter(fallbackData, { pushState: false });
+                } else {
+                  ensureFloatingPill();
+                }
+              }
+            })
+            .catch(() => {
+              const fallbackData = extractChapterData(doc, currentUrl, profile, false);
+              if (fallbackData && !fallbackData.cfBlocked) {
+                renderChapter(fallbackData, { pushState: false });
+              } else {
+                ensureFloatingPill();
+              }
+            });
           return;
         }
         const extracted = extractChapterData(

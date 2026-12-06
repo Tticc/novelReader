@@ -826,4 +826,54 @@ await (async () => {
   assert.ok(!res.blocks[0].text.includes('九九藏书'));
 }
 
-console.log('ALL 12 TEST SUITES PASSED!');
+// 13. novel543.com (稷下书院) 站点识别、VIP广告清理与书名/目录提取测试
+{
+  const n543Html = `
+  <!DOCTYPE html><html><head>
+    <title>第一章 行商浪人</title>
+    <meta name="keywords" content="戰錘，行商浪人筆記官方首發,戰錘，行商浪人筆記小說">
+    <meta name="description" content="戰錘，行商浪人筆記,戰錘，行商浪人筆記小說閱讀">
+  </head>
+  <body>
+    <div class="header"><ul class="nav"><li><a href="/">首页</a></li><li><a href="/0217320101/"></a></li></ul></div>
+    <div class="chapter-content">
+      <h1>第一章 行商浪人</h1>
+      <div class="content py-5">
+        <div class="gadBlock">广告</div>
+        <p>卡利西斯星区，漫游港，国宾馆。</p>
+        <p>西格尔从熟睡中醒来，他的左手完全是机械制成的。</p>
+        <a href="https://www.novel543.com/auth/govip.html"><p>VIP免广告阅读在 ttread.net (稷下书院VIP站)生效</p><button>点击查看</button></a>
+      </div>
+    </div>
+    <div class="foot-nav">
+      <a href="/0217320101/8001_4.html">上一章</a>
+      <a href="/0217320101/dir">目录</a>
+      <a href="/0217320101/8001_6.html">下一章</a>
+    </div>
+  </body></html>`;
+  const p = NCRCore.matchSiteProfile('https://www.novel543.com/0217320101/8001_5.html');
+  assert.equal(p.id, 'novel543');
+  assert.equal(p.isChapterUrl(new URL('https://www.novel543.com/0217320101/8001_5.html')), true);
+  assert.equal(p.isChapterUrl(new URL('https://www.novel543.com/0217320101/dir')), false);
+  assert.equal(p.isChapterUrl(new URL('https://www.novel543.com/0217320101/')), false);
+
+  const res = NCRCore.extractChapterData(
+    parseHtml(n543Html),
+    'https://www.novel543.com/0217320101/8001_5.html',
+    p,
+    false
+  );
+  assert.ok(res);
+  assert.equal(res.bookTitle, '戰錘，行商浪人筆記');
+  assert.equal(res.chapterTitle, '第一章 行商浪人');
+  assert.deepEqual(
+    res.blocks.map((b) => b.text),
+    ['卡利西斯星区，漫游港，国宾馆。', '西格尔从熟睡中醒来，他的左手完全是机械制成的。']
+  );
+  assert.equal(res.prevUrl, 'https://www.novel543.com/0217320101/8001_4.html');
+  assert.equal(res.catalogUrl, 'https://www.novel543.com/0217320101/dir');
+  assert.equal(res.nextUrl, 'https://www.novel543.com/0217320101/8001_6.html');
+  assert.equal(res.disableSpaSwap, false);
+}
+
+console.log('ALL 13 TEST SUITES PASSED!');

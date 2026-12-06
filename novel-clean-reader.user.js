@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小说净读器 (Novel Clean Reader)
 // @namespace    https://github.com/novel-clean-reader
-// @version      1.4.16
-// @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊规则及通用正文兜底）
+// @version      1.4.17
+// @description  专为 iPhone Safari 打造的小说网站去广告与护眼重排版脚本，支持后台静默预读下一章与无刷新翻页（内置 69书吧、全本小说网、99藏书网、笔趣阁、枫之羁绊、稷下书院 rules 及通用正文兜底）
 // @author       NovelReader
 // @match        *://*.69shuba.com/*
 // @match        *://*.69shuba.cx/*
@@ -13,6 +13,8 @@
 // @match        *://*.biquge.tw/*
 // @match        *://biquge.tw/*
 // @match        *://*.fengmr.com/*
+// @match        *://*.novel543.com/*
+// @match        *://novel543.com/*
 // @run-at       document-end
 // @inject-into  content
 // @noframes
@@ -369,6 +371,50 @@
       nonChapterAdSelectors: ['.tg-pc', '.tg-site', '.betip', 'iframe'],
       noisePatterns: [],
       preserveImages: true,
+      disableSpaSwap: false,
+      defaultCharset: 'utf-8',
+    },
+    {
+      id: 'novel543',
+      name: '稷下书院',
+      hosts: ['novel543.com'],
+      isChapterUrl(urlObj) {
+        return /^\/\d+\/\d+(?:_\d+)*\.html$/i.test(urlObj.pathname);
+      },
+      titleSelectors: ['.chapter-content h1', 'h1'],
+      bookTitleSelectors: [
+        'meta[property="og:novel:book_name"]',
+        'ul.nav a[href^="/"]:not([href="/"])',
+        '.header .nav a[href^="/"]:not([href="/"])',
+      ],
+      contentSelectors: ['.chapter-content .content', '.content'],
+      removeInsideContent: [
+        '.adBlock',
+        '.gadBlock',
+        '[id^="div-onead"]',
+        '[id^="div-tam-ad"]',
+        'a[href*="govip"]',
+        'script',
+        'style',
+        'ins',
+        'iframe',
+      ],
+      navSelectors: {
+        prev: ['.foot-nav a', '.read-prog-info a', 'a'],
+        catalog: ['.foot-nav a', 'ul.nav a[href^="/"]:not([href="/"])', 'a'],
+        next: ['.foot-nav a', '.read-prog-info a', 'a'],
+      },
+      nonChapterAdSelectors: [
+        '.adBlock',
+        '.gadBlock',
+        'vmfive-ad-unit',
+        'ins.adsbygoogle',
+        'iframe',
+      ],
+      noisePatterns: [
+        /VIP會員免廣告|VIP会员免广告|ttread\.net|稷下書院|稷下书院|點擊查看|点击查看/i,
+      ],
+      preserveImages: false,
       disableSpaSwap: false,
       defaultCharset: 'utf-8',
     },
@@ -807,7 +853,7 @@
       const t = String(cand || '').replace(/^《|》$/g, '').trim();
       if (!t) return true;
       if (activeProfile && activeProfile.name && t === activeProfile.name) return true;
-      return /^(首页|主页|返回首页|目录|章节目录|返回目录|书页|书架|加入书架|书签|简介|上一页|下一页|上一章|下一章|上一篇|下一篇|手机版|九九藏书|九九藏书网|笔趣阁|69书吧|全本小说网|枫之羁绊)$/.test(
+      return /^(首页|主页|返回首页|目录|目錄|章节目录|章節目錄|返回目录|返回目錄|书页|書頁|书架|加入书架|加入書架|书签|書籤|简介|簡介|上一页|上一頁|下一页|下一頁|上一章|下一章|上一篇|下一篇|手机版|手機版|九九藏书|九九藏书网|笔趣阁|69书吧|全本小说网|枫之羁绊|稷下书院|稷下書院)$/.test(
         t
       );
     };
@@ -847,6 +893,25 @@
         if (bookTitle) break;
       }
     }
+    if (!bookTitle && activeProfile && activeProfile.id === 'novel543') {
+      const descMeta = doc.querySelector('meta[name="description"]');
+      const descContent = descMeta ? descMeta.getAttribute('content') || '' : '';
+      const firstDesc = descContent.split(',')[0].replace(/^《|》$/g, '').trim();
+      if (!isBadBookTitle(firstDesc)) {
+        bookTitle = firstDesc;
+      } else {
+        const kwMeta = doc.querySelector('meta[name="keywords"]');
+        const kwContent = kwMeta ? kwMeta.getAttribute('content') || '' : '';
+        const firstKw = kwContent
+          .split(',')[0]
+          .replace(/官方首[發发].*$/, '')
+          .replace(/^《|》$/g, '')
+          .trim();
+        if (!isBadBookTitle(firstKw)) {
+          bookTitle = firstKw;
+        }
+      }
+    }
     if (!bookTitle && doc.title) {
       const titleParts = normalizeText(doc.title)
         .split(/[-_|_]/)
@@ -882,12 +947,18 @@
       doc,
       nav.catalog || ['a[rel="contents"]', 'a'],
       cleanUrlStr,
-      activeProfile && activeProfile.id === 'fengmr' ? null : /目录|章节目录|返回目录|章节列表|书页/,
+      activeProfile && activeProfile.id === 'fengmr'
+        ? null
+        : /目录|目錄|章节目录|章節目錄|返回目录|返回目錄|章节列表|章節列表|书页|書頁/,
       'contents'
     );
     if (!catalogUrl && activeProfile && activeProfile.id === '99csw') {
       const mCat = /^(https?:\/\/[^/]+\/book\/\d+\/)/i.exec(cleanUrlStr);
       if (mCat) catalogUrl = mCat[1];
+    }
+    if (!catalogUrl && activeProfile && activeProfile.id === 'novel543') {
+      const m543 = /^(https?:\/\/[^/]+\/\d+\/)/i.exec(cleanUrlStr);
+      if (m543) catalogUrl = m543[1] + 'dir';
     }
     const nextUrlRaw = findNavUrl(
       doc,

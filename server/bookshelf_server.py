@@ -1826,7 +1826,7 @@ READER_CORE_SCRIPT = """<script>
   var state = window.__NCR_INITIAL_CHAPTER__ || { is_shell: true };
   var embeddedMode = !!window.__NCR_EMBEDDED_READER__;
   var prefetchCache = new Map();
-  var batchInFlight = '';
+  var prefetchRunId = 0;
   var loadingChapter = false;
   var barsVisible = false;
   var sheetVisible = false;
@@ -2068,51 +2068,67 @@ READER_CORE_SCRIPT = """<script>
     var store = window.NCR_OFFLINE;
     if (!store || !state || state.is_shell || !state.chapter_url) return Promise.resolve();
     var targetAhead = settings.prefetchCount || 10;
-    return store.countAhead(state.chapter_url, targetAhead).then(function(info) {
-      updateAheadBadge(info.count);
-      if (info.count >= targetAhead || !info.nextMissingUrl) {
-        if (forceToast) {
-          showToast(info.count > 0 ? ('后续 ' + info.count + ' 章已在本地缓存') : '已到缓存末章');
+    var myRunId = ++prefetchRunId;
+    var anchorUrl = state.chapter_url;
+    var fetchedCount = 0;
+
+    function step() {
+      if (myRunId !== prefetchRunId || !isReaderActive() || !state || state.chapter_url !== anchorUrl) {
+        return Promise.resolve();
+      }
+      return store.countAhead(anchorUrl, targetAhead).then(function(info) {
+        if (myRunId !== prefetchRunId || !isReaderActive()) return;
+        updateAheadBadge(info.count);
+        if (info.count >= targetAhead || !info.nextMissingUrl) {
+          if (forceToast) {
+            if (fetchedCount > 0) {
+              showToast('已逐章预缓后续 ' + info.count + ' 章');
+            } else {
+              showToast(info.count > 0 ? ('后续 ' + info.count + ' 章已在本地缓存') : '已到缓存末章');
+            }
+          }
+          return;
         }
-        return;
-      }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        if (forceToast) showToast('当前离线，本地已预缓 ' + info.count + ' 章');
-        return;
-      }
-      var missingUrl = info.nextMissingUrl;
-      var needed = Math.max(1, targetAhead - info.count);
-      if (batchInFlight === missingUrl) return;
-      batchInFlight = missingUrl;
-      var apiUrl = '/api/cache/batch?url=' + encodeURIComponent(missingUrl) + '&count=' + needed + '&include_start=1&sync=0';
-      return store.fetchWithTimeout(apiUrl, {}, 10000)
-        .then(function(r) { return (r && r.ok) ? r.json() : null; })
-        .then(function(res) {
-          if (batchInFlight === missingUrl) batchInFlight = '';
-          if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
-            res.chapters.forEach(function(ch) {
-              if (prefetchCache.size >= 30) {
-                var fk = prefetchCache.keys().next().value;
-                prefetchCache.delete(fk);
-              }
-              prefetchCache.set(ch.chapter_url, ch);
-            });
-            return store.saveChapters(res.chapters).then(function() {
-              return store.countAhead(state.chapter_url, targetAhead).then(function(after) {
-                updateAheadBadge(after.count);
-                updateLocalStats();
-                if (forceToast) showToast('已预缓后续 ' + after.count + ' 章');
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          if (forceToast) showToast('当前离线，本地已预缓 ' + info.count + ' 章');
+          return;
+        }
+        var nextUrl = info.nextMissingUrl;
+        var apiUrl = '/api/cache?url=' + encodeURIComponent(nextUrl) + '&sync=0';
+        return store.fetchWithTimeout(apiUrl, {}, 6000)
+          .then(function(r) { return (r && r.ok) ? r.json() : null; })
+          .then(function(ch) {
+            if (myRunId !== prefetchRunId) return;
+            if (!ch || !ch.ok || !ch.chapter_url) {
+              if (forceToast) showToast('暂无更多可预缓章节');
+              return;
+            }
+            fetchedCount++;
+            if (prefetchCache.size >= 30) {
+              var fk = prefetchCache.keys().next().value;
+              prefetchCache.delete(fk);
+            }
+            prefetchCache.set(ch.chapter_url, ch);
+            return store.saveChapters([ch]).then(function() {
+              if (myRunId !== prefetchRunId) return;
+              updateAheadBadge(info.count + 1);
+              updateLocalStats();
+              return new Promise(function(resolve) {
+                setTimeout(function() {
+                  step().then(resolve);
+                }, 120);
               });
             });
-          } else if (forceToast) {
-            showToast('暂无更多可预缓章节');
-          }
-        })
-        .catch(function() {
-          if (batchInFlight === missingUrl) batchInFlight = '';
-          if (forceToast) showToast('网络不佳，未能补齐后续缓存');
-        });
-    });
+          })
+          .catch(function() {
+            if (forceToast && myRunId === prefetchRunId) {
+              showToast('网络不佳，已预缓 ' + info.count + ' 章');
+            }
+          });
+      });
+    }
+
+    return step();
   }
 
   function renderChapter(data, opts) {
@@ -2201,22 +2217,17 @@ READER_CORE_SCRIPT = """<script>
         return;
       }
       loadingChapter = true;
-      var cnt = (settings.prefetchCount || 10) + 1;
-      var batchUrl = '/api/cache/batch?url=' + encodeURIComponent(targetUrl) + '&count=' + cnt + '&include_start=1&sync=1';
+      var singleUrl = '/api/cache?url=' + encodeURIComponent(targetUrl) + '&sync=1';
       var fetchFn = store && store.fetchWithTimeout ? store.fetchWithTimeout : fetch;
-      fetchFn(batchUrl, {}, 8000)
+      fetchFn(singleUrl, {}, 6000)
         .then(function(r) {
           if (!r || !r.ok) throw new Error('HTTP ' + (r ? r.status : 0));
           return r.json();
         })
-        .then(function(res) {
+        .then(function(ch) {
           loadingChapter = false;
-          if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
-            if (store) store.saveChapters(res.chapters);
-            for (var i = 1; i < res.chapters.length; i++) {
-              prefetchCache.set(res.chapters[i].chapter_url, res.chapters[i]);
-            }
-            renderChapter(res.chapters[0], { reportRemote: false });
+          if (ch && ch.ok && ch.chapter_url) {
+            renderChapter(ch, { reportRemote: false });
           } else {
             showToast('章节加载失败，请稍后重试');
           }
@@ -2347,15 +2358,14 @@ READER_CORE_SCRIPT = """<script>
       }
       if (typeof navigator !== 'undefined' && navigator.onLine !== false && (chapterUrl || bookKey)) {
         var apiUrl = chapterUrl
-          ? ('/api/cache/batch?url=' + encodeURIComponent(chapterUrl) + '&count=' + ((settings.prefetchCount || 10) + 1) + '&include_start=1&sync=1')
+          ? ('/api/cache?url=' + encodeURIComponent(chapterUrl) + '&sync=1')
           : '';
         if (apiUrl) {
           return store.fetchWithTimeout(apiUrl, {}, 6000)
             .then(function(r) { return (r && r.ok) ? r.json() : null; })
-            .then(function(res) {
-              if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
-                store.saveChapters(res.chapters);
-                renderChapter(res.chapters[0], { keepScroll: true, reportRemote: false });
+            .then(function(ch) {
+              if (ch && ch.ok && ch.chapter_url) {
+                renderChapter(ch, { keepScroll: true, reportRemote: false });
                 return true;
               }
               renderOfflineUnavailable();
@@ -2373,6 +2383,7 @@ READER_CORE_SCRIPT = """<script>
   }
 
   function exitEmbeddedMode() {
+    prefetchRunId++;
     saveScrollPos(true);
     document.body.classList.remove('ncr-reader-active');
     setBars(false);
@@ -2444,6 +2455,7 @@ READER_CORE_SCRIPT = """<script>
     }
     if (target.closest('#r-cache-clear')) {
       if (window.NCR_OFFLINE) {
+        prefetchRunId++;
         window.NCR_OFFLINE.clearLocalCache().then(function() {
           prefetchCache.clear();
           updateAheadBadge(0);

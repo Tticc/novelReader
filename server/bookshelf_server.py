@@ -1612,6 +1612,7 @@ READER_STYLES = """
   #r-tail-spacer { height: 0px; width: 100%; }
   #ncr-reader-root .nav-row {
     display: flex; gap: 10px; margin-top: 28px; padding-top: 18px;
+    margin-bottom: 22vh;
     border-top: 1px solid var(--border);
   }
   #ncr-reader-root .nav-btn {
@@ -1736,9 +1737,9 @@ def render_reader_body_markup(
       <article id="r-content">{paragraphs_html}</article>
       <div id="r-tail-spacer"></div>
       <div class="nav-row">
-        {prev_foot}
-        <a id="r-foot-toc" class="nav-btn" href="{esc(toc_href)}">目录</a>
         {next_foot}
+        <a id="r-foot-toc" class="nav-btn" href="{esc(toc_href)}">目录</a>
+        {prev_foot}
       </div>
     </main>
 

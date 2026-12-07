@@ -7,6 +7,7 @@
 import argparse
 import base64
 import gzip
+import hashlib
 import html
 import json
 import math
@@ -1320,7 +1321,9 @@ OFFLINE_IDB_SCRIPT = """<script>
   function registerSW() {
     try {
       if ('serviceWorker' in navigator && window.isSecureContext) {
-        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function() {});
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(function(reg) {
+          if (reg && reg.update) reg.update().catch(function() {});
+        }).catch(function() {});
       }
     } catch (e) {}
   }
@@ -1428,117 +1431,6 @@ PWA_STANDALONE_NAV_SCRIPT = """<script>
   });
 })();
 </script>"""
-
-
-SERVICE_WORKER_JS = """const SW_CACHE_SHELL = 'ncr-shell-v2';
-const SW_CACHE_DATA = 'ncr-data-v2';
-const SHELL_URLS = [
-  '/',
-  '/cache-shell',
-  '/manifest.json',
-  '/apple-touch-icon.png?v=2',
-  '/icon-192.png?v=2',
-  '/icon-512.png?v=2'
-];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(SW_CACHE_SHELL)
-      .then((cache) => cache.addAll(SHELL_URLS))
-      .then(() => self.skipWaiting())
-      .catch(() => self.skipWaiting())
-  );
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => Promise.all(
-      keys.filter((k) => k !== SW_CACHE_SHELL && k !== SW_CACHE_DATA)
-          .map((k) => caches.delete(k))
-    )).then(() => self.clients.claim())
-  );
-});
-
-function fetchWithTimeout(request, timeoutMs) {
-  if (typeof AbortController === 'undefined') {
-    return fetch(request);
-  }
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
-  return fetch(request, { signal: ctrl.signal }).finally(() => clearTimeout(tid));
-}
-
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-
-  // 静态图标与清单：缓存优先 + 后台更新
-  if (url.pathname === '/manifest.json' || url.pathname.endsWith('.png')) {
-    event.respondWith(
-      caches.match(req).then((cached) => {
-        const net = fetch(req).then((resp) => {
-          if (resp && resp.ok) {
-            const copy = resp.clone();
-            caches.open(SW_CACHE_SHELL).then((c) => c.put(req, copy));
-          }
-          return resp;
-        }).catch(() => cached);
-        return cached || net;
-      })
-    );
-    return;
-  }
-
-  // 页面导航：1.5 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
-  if (req.mode === 'navigate') {
-    event.respondWith(
-      fetchWithTimeout(req, 1500).then((resp) => {
-        if (resp && resp.ok) {
-          if (url.pathname === '/' || url.pathname === '/index.html') {
-            const copy = resp.clone();
-            caches.open(SW_CACHE_SHELL).then((c) => c.put('/', copy));
-          } else if (url.pathname === '/book') {
-            const copy = resp.clone();
-            caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
-          }
-        }
-        return resp;
-      }).catch(async () => {
-        if (url.pathname === '/cache' || url.pathname === '/cache-shell' || url.pathname === '/read') {
-          const shell = await caches.match('/cache-shell');
-          if (shell) return shell;
-        }
-        if (url.pathname === '/book') {
-          const cachedToc = await caches.match(req);
-          if (cachedToc) return cachedToc;
-        }
-        const home = await caches.match('/');
-        if (home) return home;
-        return new Response('<h3>当前离线，请联网后打开一次书架以激活离线缓存</h3>', {
-          status: 503,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' }
-        });
-      })
-    );
-    return;
-  }
-
-  // 书架与目录列表 API：3 秒网络优先，离线回退缓存
-  if (url.pathname === '/api/books' || url.pathname === '/api/book') {
-    event.respondWith(
-      fetchWithTimeout(req, 3000).then((resp) => {
-        if (resp && resp.ok) {
-          const copy = resp.clone();
-          caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
-        }
-        return resp;
-      }).catch(() => caches.match(req))
-    );
-  }
-});
-"""
 
 
 READER_THEME_BOOT_SCRIPT = """<script>
@@ -2596,6 +2488,130 @@ BASE_THEME_CSS = """
   .btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
   .btn.ghost { background: transparent; }
   .btn.danger { color: #c94a4a; }
+"""
+
+
+UI_BUILD_HASH = hashlib.sha1(
+    (
+        BASE_THEME_CSS
+        + READER_STYLES
+        + READER_CORE_SCRIPT
+        + OFFLINE_IDB_SCRIPT
+        + PWA_HOME_BOOT_SCRIPT
+        + PWA_STANDALONE_NAV_SCRIPT
+        + render_reader_body_markup()
+    ).encode("utf-8")
+).hexdigest()[:10]
+
+
+SERVICE_WORKER_JS = f"""const SW_CACHE_SHELL = 'ncr-shell-{UI_BUILD_HASH}';
+const SW_CACHE_DATA = 'ncr-data-{UI_BUILD_HASH}';
+const SHELL_URLS = [
+  '/',
+  '/cache-shell',
+  '/manifest.json',
+  '/apple-touch-icon.png?v=2',
+  '/icon-192.png?v=2',
+  '/icon-512.png?v=2'
+];
+
+self.addEventListener('install', (event) => {{
+  event.waitUntil(
+    caches.open(SW_CACHE_SHELL)
+      .then((cache) => cache.addAll(SHELL_URLS.map((u) => new Request(u, {{ cache: 'reload' }}))))
+      .then(() => self.skipWaiting())
+      .catch(() => self.skipWaiting())
+  );
+}});
+
+self.addEventListener('activate', (event) => {{
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(
+      keys.filter((k) => k !== SW_CACHE_SHELL && k !== SW_CACHE_DATA)
+          .map((k) => caches.delete(k))
+    )).then(() => self.clients.claim())
+  );
+}});
+
+function fetchWithTimeout(request, timeoutMs) {{
+  if (typeof AbortController === 'undefined') {{
+    return fetch(request);
+  }}
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(request, {{ signal: ctrl.signal }}).finally(() => clearTimeout(tid));
+}}
+
+self.addEventListener('fetch', (event) => {{
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // 静态图标与清单：缓存优先 + 后台更新
+  if (url.pathname === '/manifest.json' || url.pathname.endsWith('.png')) {{
+    event.respondWith(
+      caches.match(req).then((cached) => {{
+        const net = fetch(req).then((resp) => {{
+          if (resp && resp.ok) {{
+            const copy = resp.clone();
+            caches.open(SW_CACHE_SHELL).then((c) => c.put(req, copy));
+          }}
+          return resp;
+        }}).catch(() => cached);
+        return cached || net;
+      }})
+    );
+    return;
+  }}
+
+  // 页面导航：2.2 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
+  if (req.mode === 'navigate') {{
+    event.respondWith(
+      fetchWithTimeout(req, 2200).then((resp) => {{
+        if (resp && resp.ok) {{
+          if (url.pathname === '/' || url.pathname === '/index.html') {{
+            const copy = resp.clone();
+            caches.open(SW_CACHE_SHELL).then((c) => c.put('/', copy));
+          }} else if (url.pathname === '/book') {{
+            const copy = resp.clone();
+            caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
+          }}
+        }}
+        return resp;
+      }}).catch(async () => {{
+        if (url.pathname === '/cache' || url.pathname === '/cache-shell' || url.pathname === '/read') {{
+          const shell = await caches.match('/cache-shell');
+          if (shell) return shell;
+        }}
+        if (url.pathname === '/book') {{
+          const cachedToc = await caches.match(req);
+          if (cachedToc) return cachedToc;
+        }}
+        const home = await caches.match('/');
+        if (home) return home;
+        return new Response('<h3>当前离线，请联网后打开一次书架以激活离线缓存</h3>', {{
+          status: 503,
+          headers: {{ 'Content-Type': 'text/html; charset=utf-8' }}
+        }});
+      }})
+    );
+    return;
+  }}
+
+  // 书架与目录列表 API：3 秒网络优先，离线回退缓存
+  if (url.pathname === '/api/books' || url.pathname === '/api/book') {{
+    event.respondWith(
+      fetchWithTimeout(req, 3000).then((resp) => {{
+        if (resp && resp.ok) {{
+          const copy = resp.clone();
+          caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
+        }}
+        return resp;
+      }}).catch(() => caches.match(req))
+    );
+  }}
+}});
 """
 
 

@@ -439,7 +439,8 @@ class BookshelfServerTest(unittest.TestCase):
         ) as resp:
             self.assertEqual(resp.status, 200)
             body = resp.read().decode("utf-8")
-            self.assertIn("离线 2/3 章", body)
+            self.assertIn("r-cache-badge", body)
+            self.assertNotIn("离线 2/3 章", body)
         book_now = self.store.get_book(cat)
         self.assertEqual(book_now["chapter_url"], u2)
         self.assertEqual(book_now["chapter_title"], "第2章 进阶")

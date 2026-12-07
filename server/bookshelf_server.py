@@ -1706,7 +1706,6 @@ def render_reader_body_markup(
     prev_href: str = "",
     next_href: str = "",
     toc_href: str = "/",
-    progress_text: str = "",
 ) -> str:
     esc = html.escape
     prev_foot = (
@@ -1731,7 +1730,6 @@ def render_reader_body_markup(
         <span class="book-name" id="r-book-name">{esc(book_title)}</span>
         <span class="status-right">
           <span class="cache-pill" id="r-cache-badge"></span>
-          <span id="r-progress-text">{esc(progress_text)}</span>
         </span>
       </div>
       <h1 id="r-title">{esc(chapter_title)}</h1>
@@ -1841,7 +1839,6 @@ READER_CORE_SCRIPT = """<script>
   var elOriginLink = document.getElementById('r-origin-link');
   var elBookName = document.getElementById('r-book-name');
   var elCacheBadge = document.getElementById('r-cache-badge');
-  var elProgressText = document.getElementById('r-progress-text');
   var elTitle = document.getElementById('r-title');
   var elContent = document.getElementById('r-content');
   var elTailSpacer = document.getElementById('r-tail-spacer');
@@ -2137,7 +2134,6 @@ READER_CORE_SCRIPT = """<script>
     document.title = data.chapter_title + ' - 离线阅读';
     elTopTitle.textContent = data.chapter_title;
     elBookName.textContent = data.book_title;
-    elProgressText.textContent = '离线 ' + data.chapter_index + '/' + data.total_cached + ' 章';
     elTitle.textContent = data.chapter_title;
     elOriginLink.setAttribute('href', data.chapter_url || '#');
     elFootToc.setAttribute('href', data.toc_href || '/?home=1');
@@ -2182,7 +2178,6 @@ READER_CORE_SCRIPT = """<script>
     state = { is_shell: true };
     elTopTitle.textContent = '暂无本地缓存';
     elBookName.textContent = '离线模式';
-    elProgressText.textContent = '';
     elTitle.textContent = '无法加载章节';
     elContent.innerHTML = '<div class="offline-empty">' + (msg || '当前网络异常，且本地暂未缓存该章节。请联网后打开一次书架或章节以完成本地缓存。') + '</div>';
     setNavBtn(elFootPrev, '', '上一章', '上一章');
@@ -3286,7 +3281,6 @@ def render_cached_chapter_html(
         toc_href = "/?home=1"
         prev_href = ""
         next_href = ""
-        progress_text = ""
         title_txt = "离线阅读 - 小说书架"
     else:
         payload = build_cache_payload(row, prev_cached_url, next_cached_url)
@@ -3294,7 +3288,6 @@ def render_cached_chapter_html(
         toc_href = payload["toc_href"]
         prev_href = "/cache?" + urllib.parse.urlencode({"url": prev_cached_url}) if prev_cached_url else ""
         next_href = "/cache?" + urllib.parse.urlencode({"url": next_cached_url}) if next_cached_url else ""
-        progress_text = f"离线 {payload['chapter_index']}/{payload['total_cached']} 章"
         title_txt = f"{row['chapter_title']} - 离线阅读"
 
     initial_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
@@ -3306,7 +3299,6 @@ def render_cached_chapter_html(
         prev_href=prev_href,
         next_href=next_href,
         toc_href=toc_href,
-        progress_text=progress_text,
     )
 
     return f"""<!DOCTYPE html>

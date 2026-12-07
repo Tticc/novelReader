@@ -1491,10 +1491,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 页面导航：2.5 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
+  // 页面导航：1.5 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetchWithTimeout(req, 2500).then((resp) => {
+      fetchWithTimeout(req, 1500).then((resp) => {
         if (resp && resp.ok) {
           if (url.pathname === '/' || url.pathname === '/index.html') {
             const copy = resp.clone();
@@ -2941,7 +2941,7 @@ window.__NCR_INITIAL_BOOKS__ = {snap_json};
     openBookWithFallback(bk, '');
   }});
 
-  // 冷启动恢复处理（不强行裸跳，断网自动回落本地缓存）
+  // 冷启动恢复处理：优先 0ms 打开本地 IndexedDB 已缓存章节，后台校对服务端是否有更新进度
   var bootTarget = window.__NCR_BOOT_TARGET__;
   if (bootTarget) {{
     if (bootTarget.type === 'cache') {{
@@ -2950,27 +2950,43 @@ window.__NCR_INITIAL_BOOKS__ = {snap_json};
       if (bootTarget.url && bootTarget.url.indexOf('url=') >= 0) {{
         lastUrl = new URLSearchParams(bootTarget.url.split('?')[1] || '').get('url') || '';
       }}
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {{
-        if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
-      }} else {{
-        if (splash) splash.classList.add('show');
+      var openedLocally = false;
+      var localCheck = (store && lastUrl) ? store.getChapter(lastUrl) : Promise.resolve(null);
+      localCheck.then(function(localCh) {{
+        if (bootCancelled) return;
+        if (localCh && localCh.chapter_url && window.NCR_READER) {{
+          openedLocally = true;
+          window.NCR_READER.openOfflineTarget(bk, lastUrl);
+        }} else if (splash && navigator.onLine !== false) {{
+          splash.classList.add('show');
+        }}
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {{
+          if (!openedLocally && window.NCR_READER) {{
+            window.NCR_READER.openOfflineTarget(bk, lastUrl);
+          }}
+          return;
+        }}
         store.fetchWithTimeout('/api/read-target?key=' + encodeURIComponent(bk), {{}}, 2000)
           .then(function(r) {{ return (r && r.ok) ? r.json() : null; }})
           .then(function(res) {{
             if (bootCancelled) return;
             if (res && res.ok && res.mode === 'cache' && res.url) {{
-              window.location.replace('/cache?url=' + encodeURIComponent(res.url));
-            }} else {{
+              if (!openedLocally) {{
+                window.location.replace('/cache?url=' + encodeURIComponent(res.url));
+              }} else if (res.url !== lastUrl && document.body.classList.contains('ncr-reader-active')) {{
+                window.location.replace('/cache?url=' + encodeURIComponent(res.url));
+              }}
+            }} else if (!openedLocally) {{
               hideSplash();
               if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
             }}
           }})
           .catch(function() {{
-            if (bootCancelled) return;
+            if (bootCancelled || openedLocally) return;
             hideSplash();
             if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
           }});
-      }}
+      }});
     }} else if (bootTarget.type === 'book' && bootTarget.url) {{
       if (typeof navigator !== 'undefined' && navigator.onLine !== false) {{
         if (splash) splash.classList.add('show');

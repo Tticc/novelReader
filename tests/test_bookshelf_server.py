@@ -654,6 +654,95 @@ class BookshelfServerTest(unittest.TestCase):
         )
         self.assertEqual(ordered[-1]["chapter_url"], "https://m.99csw.com/book/11078/399334.html")
 
+    def test_batch_cache_10_chapters_sw_shell_and_read_target(self):
+        # 1. /sw.js 与 /cache-shell 检查
+        with urllib.request.urlopen(self._url("/sw.js")) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("javascript", resp.headers.get("Content-Type", ""))
+            self.assertEqual(resp.headers.get("Service-Worker-Allowed"), "/")
+            sw_body = resp.read().decode("utf-8")
+            self.assertIn("/cache-shell", sw_body)
+            self.assertIn("/manifest.json", sw_body)
+
+        with urllib.request.urlopen(self._url("/cache-shell")) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers.get("Cache-Control"), "no-cache")
+            shell_html = resp.read().decode("utf-8")
+            self.assertIn("NCR_OFFLINE", shell_html)
+            self.assertIn('data-set-prefetch="10"', shell_html)
+            self.assertIn('"is_shell": true', shell_html)
+
+        # 2. 写入 15 章测试默认 10 章批量缓存接口
+        cat = "https://www.69shuba.com/book/321/"
+        for i in range(1, 16):
+            self.store.upsert_progress(
+                book_title="批量缓存测试",
+                chapter_title=f"第{i}章",
+                chapter_url=f"https://www.69shuba.com/txt/321/{i}",
+                catalog_url=cat,
+                site_name="69书吧",
+                content_text=f"第{i}章第一段\n第{i}章第二段",
+                prev_url=f"https://www.69shuba.com/txt/321/{i-1}" if i > 1 else "",
+                next_url=f"https://www.69shuba.com/txt/321/{i+1}" if i < 15 else "",
+                cache_only=(i > 1),
+            )
+
+        # 默认 count=10, include_start=1, sync=0
+        u2 = "https://www.69shuba.com/txt/321/2"
+        batch_url = self._url("/api/cache/batch?" + urllib.parse.urlencode({"url": u2}))
+        req = urllib.request.Request(batch_url, headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding") == "gzip":
+                raw = gzip.decompress(raw)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["count"], 10)
+            self.assertEqual(len(data["chapters"]), 10)
+            self.assertEqual(data["chapters"][0]["chapter_title"], "第2章")
+            self.assertEqual(data["chapters"][-1]["chapter_title"], "第11章")
+            self.assertEqual(data["chapters"][0]["paragraphs"], ["第2章第一段", "第2章第二段"])
+        # sync=0 时不覆盖当前进度第 1 章
+        self.assertEqual(
+            self.store.get_book(cat)["chapter_url"],
+            "https://www.69shuba.com/txt/321/1",
+        )
+
+        # include_start=0 & sync=1 时从第 3 章开始返回并同步第 3 章进度
+        batch_sync_url = self._url(
+            "/api/cache/batch?"
+            + urllib.parse.urlencode({"url": u2, "count": "5", "include_start": "0", "sync": "1"})
+        )
+        with urllib.request.urlopen(batch_sync_url) as resp:
+            data2 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(data2["count"], 5)
+            self.assertEqual(data2["chapters"][0]["chapter_title"], "第3章")
+            self.assertEqual(data2["chapters"][-1]["chapter_title"], "第7章")
+        self.assertEqual(
+            self.store.get_book(cat)["chapter_url"],
+            "https://www.69shuba.com/txt/321/3",
+        )
+
+        # /api/read-target 返回最新解析目标
+        with urllib.request.urlopen(
+            self._url("/api/read-target?" + urllib.parse.urlencode({"key": cat}))
+        ) as resp:
+            rt = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(rt["ok"])
+            self.assertEqual(rt["mode"], "cache")
+            self.assertEqual(rt["url"], "https://www.69shuba.com/txt/321/3")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(self._url("/api/read-target?key=missing"))
+        self.assertEqual(ctx.exception.code, 404)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(
+                self._url("/api/cache/batch?" + urllib.parse.urlencode({"url": "https://www.69shuba.com/txt/321/999"}))
+            )
+        self.assertEqual(ctx.exception.code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

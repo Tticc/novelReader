@@ -574,8 +574,16 @@ class BookshelfStore:
                 (chapter_url,),
             ).fetchone()
             if not row:
+                canon = canonicalize_chapter_url(chapter_url)
+                if canon and canon != chapter_url:
+                    row = self._conn.execute(
+                        "SELECT * FROM cached_chapters WHERE chapter_url = ?",
+                        (canon,),
+                    ).fetchone()
+            if not row:
                 return None, "", ""
             item = dict(row)
+            actual_url = item["chapter_url"]
             book_key = item["book_key"]
 
             # 优先使用章节记录的 prev_url / next_url（需确认也在离线库中），否则按顺序查找相邻缓存章
@@ -606,8 +614,8 @@ class BookshelfStore:
             ).fetchall()
             urls = [r["chapter_url"] for r in ordered]
             item["_total_cached"] = len(urls)
-            if chapter_url in urls:
-                idx = urls.index(chapter_url)
+            if actual_url in urls:
+                idx = urls.index(actual_url)
                 if not prev_cached and idx > 0:
                     prev_cached = urls[idx - 1]
                 if not next_cached and idx + 1 < len(urls):
@@ -619,6 +627,92 @@ class BookshelfStore:
                 item["_toc_page"] = 1
 
             return item, prev_cached, next_cached
+
+    def get_cached_chapters_batch(
+        self, start_url: str, count: int = 10, include_start: bool = True
+    ) -> list[dict]:
+        """按阅读链顺序批量获取最多 count 章离线正文（默认 10 章），用于客户端一次预缓存。"""
+        limit = max(1, min(30, int(count or 10)))
+        if not start_url:
+            return []
+        with self._lock:
+            start_row = self._conn.execute(
+                "SELECT chapter_url, book_key FROM cached_chapters WHERE chapter_url = ?",
+                (start_url,),
+            ).fetchone()
+            if not start_row:
+                canon = canonicalize_chapter_url(start_url)
+                if canon and canon != start_url:
+                    start_row = self._conn.execute(
+                        "SELECT chapter_url, book_key FROM cached_chapters WHERE chapter_url = ?",
+                        (canon,),
+                    ).fetchone()
+            if not start_row:
+                return []
+
+            actual_start = start_row["chapter_url"]
+            book_key = start_row["book_key"]
+
+            ordered_rows = self._conn.execute(
+                """
+                SELECT chapter_url, prev_url, next_url
+                FROM cached_chapters
+                WHERE book_key = ?
+                ORDER BY seq ASC, cached_at ASC
+                """,
+                (book_key,),
+            ).fetchall()
+            if not ordered_rows:
+                return []
+
+            urls = [r["chapter_url"] for r in ordered_rows]
+            url_to_idx = {u: i for i, u in enumerate(urls)}
+            link_map = {r["chapter_url"]: (r["prev_url"] or "", r["next_url"] or "") for r in ordered_rows}
+            total_cached = len(urls)
+
+            def resolve_prev(u: str) -> str:
+                p, _ = link_map.get(u, ("", ""))
+                if p and p in url_to_idx:
+                    return p
+                idx = url_to_idx.get(u, -1)
+                return urls[idx - 1] if idx > 0 else ""
+
+            def resolve_next(u: str) -> str:
+                _, n = link_map.get(u, ("", ""))
+                if n and n in url_to_idx:
+                    return n
+                idx = url_to_idx.get(u, -1)
+                return urls[idx + 1] if 0 <= idx < total_cached - 1 else ""
+
+            selected_urls: list[str] = []
+            visited: set[str] = set()
+            cur = actual_start if include_start else resolve_next(actual_start)
+            while cur and cur not in visited and len(selected_urls) < limit:
+                visited.add(cur)
+                selected_urls.append(cur)
+                cur = resolve_next(cur)
+
+            if not selected_urls:
+                return []
+
+            placeholders = ",".join("?" for _ in selected_urls)
+            fetched = self._conn.execute(
+                f"SELECT * FROM cached_chapters WHERE chapter_url IN ({placeholders})",
+                tuple(selected_urls),
+            ).fetchall()
+            by_url = {r["chapter_url"]: dict(r) for r in fetched}
+
+            result = []
+            for u in selected_urls:
+                item = by_url.get(u)
+                if not item:
+                    continue
+                idx = url_to_idx.get(u, 0)
+                item["_total_cached"] = total_cached
+                item["_chapter_index"] = idx + 1
+                item["_toc_page"] = (idx // 50) + 1
+                result.append(build_cache_payload(item, resolve_prev(u), resolve_next(u)))
+            return result
 
     def update_reading_progress(
         self, book_key: str, chapter_title: str, chapter_url: str
@@ -909,8 +1003,352 @@ PWA_META_COMMON = """<meta charset="utf-8">
 PWA_THEME_COLOR_AUTO = """<meta name="theme-color" content="#f6f1e7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f0f11" media="(prefers-color-scheme: dark)">"""
 
-# 首页冷启动恢复脚本：iOS 杀掉独立 App 后重开会从 start_url("/") 启动，
-# 此时根据 sessionStorage 判定为冷启动，若上次停留在阅读页或目录页则无闪烁恢复。
+# 共享客户端 IndexedDB 离线章节缓存 + 弱网进度同步队列 + Service Worker 注册
+OFFLINE_IDB_SCRIPT = """<script>
+(function(){
+  var DB_NAME = 'ncr_offline_v1';
+  var DB_VER = 1;
+  var PENDING_KEY = 'ncr_pending_progress_v1';
+  var BOOKS_SNAP_KEY = 'ncr_books_snapshot_v1';
+  var MAX_CHAPTERS = 600;
+  var dbPromise = null;
+
+  function openDb() {
+    if (dbPromise) return dbPromise;
+    if (typeof indexedDB === 'undefined') {
+      dbPromise = Promise.resolve(null);
+      return dbPromise;
+    }
+    dbPromise = new Promise(function(resolve) {
+      try {
+        var req = indexedDB.open(DB_NAME, DB_VER);
+        req.onupgradeneeded = function(e) {
+          var db = e.target.result;
+          if (!db.objectStoreNames.contains('chapters')) {
+            var chStore = db.createObjectStore('chapters', { keyPath: 'chapter_url' });
+            chStore.createIndex('by_book', 'book_key', { unique: false });
+          }
+          if (!db.objectStoreNames.contains('books')) {
+            db.createObjectStore('books', { keyPath: 'book_key' });
+          }
+        };
+        req.onsuccess = function(e) { resolve(e.target.result); };
+        req.onerror = function() { resolve(null); };
+      } catch (err) {
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+
+  function saveChapters(list) {
+    if (!Array.isArray(list) || !list.length) return Promise.resolve(0);
+    return openDb().then(function(db) {
+      if (!db) return 0;
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readwrite');
+          var store = tx.objectStore('chapters');
+          var now = Date.now();
+          var saved = 0;
+          list.forEach(function(item) {
+            if (!item || !item.chapter_url || item.is_shell) return;
+            var rec = Object.assign({}, item, {
+              cached_at: item.cached_at || now,
+              accessed_at: now
+            });
+            store.put(rec);
+            saved++;
+          });
+          tx.oncomplete = function() {
+            trimChapters(db).then(function() { resolve(saved); });
+          };
+          tx.onerror = function() { resolve(saved); };
+        } catch (err) {
+          resolve(0);
+        }
+      });
+    });
+  }
+
+  function trimChapters(db) {
+    return new Promise(function(resolve) {
+      try {
+        var tx = db.transaction('chapters', 'readwrite');
+        var store = tx.objectStore('chapters');
+        var cntReq = store.count();
+        cntReq.onsuccess = function() {
+          var total = cntReq.result || 0;
+          if (total <= MAX_CHAPTERS) { resolve(); return; }
+          var allReq = store.getAll();
+          allReq.onsuccess = function() {
+            var items = allReq.result || [];
+            items.sort(function(a, b) { return (a.accessed_at || 0) - (b.accessed_at || 0); });
+            var removeCount = items.length - MAX_CHAPTERS;
+            for (var i = 0; i < removeCount; i++) {
+              store.delete(items[i].chapter_url);
+            }
+            resolve();
+          };
+          allReq.onerror = function() { resolve(); };
+        };
+        cntReq.onerror = function() { resolve(); };
+      } catch (err) {
+        resolve();
+      }
+    });
+  }
+
+  function getChapter(url) {
+    if (!url) return Promise.resolve(null);
+    return openDb().then(function(db) {
+      if (!db) return null;
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readonly');
+          var req = tx.objectStore('chapters').get(url);
+          req.onsuccess = function() { resolve(req.result || null); };
+          req.onerror = function() { resolve(null); };
+        } catch (err) {
+          resolve(null);
+        }
+      });
+    });
+  }
+
+  function getBookChapters(bookKey) {
+    if (!bookKey) return Promise.resolve([]);
+    return openDb().then(function(db) {
+      if (!db) return [];
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readonly');
+          var idx = tx.objectStore('chapters').index('by_book');
+          var req = idx.getAll(bookKey);
+          req.onsuccess = function() {
+            var list = req.result || [];
+            list.sort(function(a, b) { return (a.chapter_index || 0) - (b.chapter_index || 0); });
+            resolve(list);
+          };
+          req.onerror = function() { resolve([]); };
+        } catch (err) {
+          resolve([]);
+        }
+      });
+    });
+  }
+
+  function getLatestChapterForBook(bookKey) {
+    return getBookChapters(bookKey).then(function(list) {
+      if (!list.length) return null;
+      try {
+        var rawP = localStorage.getItem(PENDING_KEY);
+        var pending = rawP ? JSON.parse(rawP) : {};
+        if (pending && pending[bookKey] && pending[bookKey].chapter_url) {
+          var targetU = pending[bookKey].chapter_url;
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].chapter_url === targetU) return list[i];
+          }
+        }
+      } catch (e) {}
+      list.sort(function(a, b) { return (b.accessed_at || 0) - (a.accessed_at || 0); });
+      return list[0];
+    });
+  }
+
+  function countAhead(startUrl, maxCount) {
+    var limit = Math.max(1, maxCount || 10);
+    return openDb().then(function(db) {
+      if (!db || !startUrl) return { count: 0, lastCachedUrl: startUrl, nextMissingUrl: '' };
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readonly');
+          var store = tx.objectStore('chapters');
+          var visited = {};
+          var ahead = 0;
+          var lastCached = startUrl;
+
+          function step(curUrl, isFirst) {
+            if (!curUrl || visited[curUrl] || ahead >= limit) {
+              resolve({ count: ahead, lastCachedUrl: lastCached, nextMissingUrl: ahead >= limit ? '' : curUrl });
+              return;
+            }
+            visited[curUrl] = true;
+            var req = store.get(curUrl);
+            req.onsuccess = function() {
+              var rec = req.result;
+              if (!rec) {
+                resolve({ count: ahead, lastCachedUrl: lastCached, nextMissingUrl: curUrl });
+                return;
+              }
+              if (!isFirst) {
+                ahead++;
+                lastCached = rec.chapter_url;
+              }
+              if (ahead >= limit || !rec.next_cached_url) {
+                resolve({
+                  count: ahead,
+                  lastCachedUrl: lastCached,
+                  nextMissingUrl: ahead >= limit ? '' : (rec.next_cached_url || '')
+                });
+                return;
+              }
+              step(rec.next_cached_url, false);
+            };
+            req.onerror = function() {
+              resolve({ count: ahead, lastCachedUrl: lastCached, nextMissingUrl: curUrl });
+            };
+          }
+          step(startUrl, true);
+        } catch (err) {
+          resolve({ count: 0, lastCachedUrl: startUrl, nextMissingUrl: '' });
+        }
+      });
+    });
+  }
+
+  function clearLocalCache() {
+    return openDb().then(function(db) {
+      if (!db) return;
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readwrite');
+          tx.objectStore('chapters').clear();
+          tx.oncomplete = function() { resolve(); };
+          tx.onerror = function() { resolve(); };
+        } catch (err) {
+          resolve();
+        }
+      });
+    });
+  }
+
+  function getStats() {
+    return openDb().then(function(db) {
+      if (!db) return { total: 0 };
+      return new Promise(function(resolve) {
+        try {
+          var tx = db.transaction('chapters', 'readonly');
+          var req = tx.objectStore('chapters').count();
+          req.onsuccess = function() { resolve({ total: req.result || 0 }); };
+          req.onerror = function() { resolve({ total: 0 }); };
+        } catch (err) {
+          resolve({ total: 0 });
+        }
+      });
+    });
+  }
+
+  function loadPendingMap() {
+    try {
+      var raw = localStorage.getItem(PENDING_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (e) { return {}; }
+  }
+
+  function savePendingMap(map) {
+    try { localStorage.setItem(PENDING_KEY, JSON.stringify(map || {})); } catch (e) {}
+  }
+
+  function queueProgress(bookKey, chapterTitle, chapterUrl) {
+    if (!bookKey || !chapterUrl) return;
+    var map = loadPendingMap();
+    map[bookKey] = {
+      book_key: bookKey,
+      chapter_title: chapterTitle || '',
+      chapter_url: chapterUrl,
+      ts: Date.now()
+    };
+    savePendingMap(map);
+  }
+
+  function flushProgressQueue() {
+    var map = loadPendingMap();
+    var keys = Object.keys(map);
+    if (!keys.length) return Promise.resolve(0);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve(0);
+    var synced = 0;
+    return Promise.all(keys.map(function(bk) {
+      var item = map[bk];
+      if (!item || !item.chapter_url) { delete map[bk]; return Promise.resolve(); }
+      return fetchWithTimeout('/api/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({
+          book_key: item.book_key,
+          chapter_title: item.chapter_title,
+          chapter_url: item.chapter_url
+        })
+      }, 4000).then(function(r) {
+        if (r && (r.ok || r.status === 404 || r.status === 400)) {
+          var cur = loadPendingMap();
+          if (cur[bk] && cur[bk].ts === item.ts) {
+            delete cur[bk];
+            savePendingMap(cur);
+          }
+          if (r.ok) synced++;
+        }
+      }).catch(function() {});
+    })).then(function() { return synced; });
+  }
+
+  function fetchWithTimeout(url, opts, timeoutMs) {
+    if (typeof AbortController === 'undefined') {
+      return fetch(url, opts);
+    }
+    var ctrl = new AbortController();
+    var tid = setTimeout(function() { ctrl.abort(); }, timeoutMs || 3500);
+    var merged = Object.assign({}, opts || {}, { signal: ctrl.signal });
+    return fetch(url, merged).finally(function() { clearTimeout(tid); });
+  }
+
+  function saveBooksSnapshot(books) {
+    if (!Array.isArray(books)) return;
+    try { localStorage.setItem(BOOKS_SNAP_KEY, JSON.stringify({ ts: Date.now(), books: books })); } catch (e) {}
+  }
+
+  function getBooksSnapshot() {
+    try {
+      var raw = localStorage.getItem(BOOKS_SNAP_KEY);
+      var obj = raw ? JSON.parse(raw) : null;
+      return (obj && Array.isArray(obj.books)) ? obj.books : [];
+    } catch (e) { return []; }
+  }
+
+  function registerSW() {
+    try {
+      if ('serviceWorker' in navigator && window.isSecureContext) {
+        navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function() {});
+      }
+    } catch (e) {}
+  }
+
+  window.NCR_OFFLINE = {
+    saveChapters: saveChapters,
+    getChapter: getChapter,
+    getBookChapters: getBookChapters,
+    getLatestChapterForBook: getLatestChapterForBook,
+    countAhead: countAhead,
+    clearLocalCache: clearLocalCache,
+    getStats: getStats,
+    queueProgress: queueProgress,
+    loadPendingMap: loadPendingMap,
+    flushProgressQueue: flushProgressQueue,
+    fetchWithTimeout: fetchWithTimeout,
+    saveBooksSnapshot: saveBooksSnapshot,
+    getBooksSnapshot: getBooksSnapshot
+  };
+
+  registerSW();
+  window.addEventListener('online', function() { flushProgressQueue(); });
+  setTimeout(function() { flushProgressQueue(); }, 300);
+})();
+</script>"""
+
+# 首页冷启动恢复脚本：iOS 杀掉独立 App 后重开会从 start_url("/") 启动。
+# 优化为「非阻塞探活 + 离线本地缓存兜底」，避免弱网下直接跳转 /read 导致白屏。
 PWA_HOME_BOOT_SCRIPT = """<script>
 (function(){
   var LAST_KEY = 'ncr_pwa_last_view_v1';
@@ -919,6 +1357,7 @@ PWA_HOME_BOOT_SCRIPT = """<script>
     return window.navigator.standalone === true ||
       (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
   }
+  window.__NCR_BOOT_TARGET__ = null;
   try {
     var params = new URLSearchParams(window.location.search || '');
     var forcedHome = params.get('home') === '1';
@@ -937,17 +1376,8 @@ PWA_HOME_BOOT_SCRIPT = """<script>
       var raw = localStorage.getItem(LAST_KEY);
       if (raw) {
         var last = JSON.parse(raw);
-        if (last && last.type === 'cache') {
-          if (last.bookKey) {
-            window.location.replace('/read?key=' + encodeURIComponent(last.bookKey));
-            return;
-          }
-          if (last.url && last.url.indexOf('/cache?') === 0) {
-            window.location.replace(last.url);
-            return;
-          }
-        } else if (last && last.type === 'book' && last.url && last.url.indexOf('/book?') === 0) {
-          window.location.replace(last.url);
+        if (last && (last.type === 'cache' || last.type === 'book')) {
+          window.__NCR_BOOT_TARGET__ = last;
           return;
         }
       }
@@ -959,14 +1389,16 @@ PWA_HOME_BOOT_SCRIPT = """<script>
 })();
 </script>"""
 
-# 通用独立 App 导航与 bfcache 刷新脚本（站内跳转留在独立窗口，外链正常交由系统处理）
+# 通用独立 App 导航与 bfcache 处理脚本（不强制 reload 避免弱网白屏）
 PWA_STANDALONE_NAV_SCRIPT = """<script>
 (function(){
   var LAST_KEY = 'ncr_pwa_last_view_v1';
   var SESS_KEY = 'ncr_pwa_session_v1';
   try { sessionStorage.setItem(SESS_KEY, '1'); } catch (e) {}
   window.addEventListener('pageshow', function(e){
-    if (e.persisted) { window.location.reload(); }
+    if (e.persisted && window.NCR_OFFLINE) {
+      window.NCR_OFFLINE.flushProgressQueue();
+    }
   });
   var isStandalone = window.navigator.standalone === true ||
     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
@@ -994,6 +1426,1136 @@ PWA_STANDALONE_NAV_SCRIPT = """<script>
       }
     } catch (err) {}
   });
+})();
+</script>"""
+
+
+SERVICE_WORKER_JS = """const SW_CACHE_SHELL = 'ncr-shell-v2';
+const SW_CACHE_DATA = 'ncr-data-v2';
+const SHELL_URLS = [
+  '/',
+  '/cache-shell',
+  '/manifest.json',
+  '/apple-touch-icon.png?v=2',
+  '/icon-192.png?v=2',
+  '/icon-512.png?v=2'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(SW_CACHE_SHELL)
+      .then((cache) => cache.addAll(SHELL_URLS))
+      .then(() => self.skipWaiting())
+      .catch(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(
+      keys.filter((k) => k !== SW_CACHE_SHELL && k !== SW_CACHE_DATA)
+          .map((k) => caches.delete(k))
+    )).then(() => self.clients.claim())
+  );
+});
+
+function fetchWithTimeout(request, timeoutMs) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(request);
+  }
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(request, { signal: ctrl.signal }).finally(() => clearTimeout(tid));
+}
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // 静态图标与清单：缓存优先 + 后台更新
+  if (url.pathname === '/manifest.json' || url.pathname.endsWith('.png')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        const net = fetch(req).then((resp) => {
+          if (resp && resp.ok) {
+            const copy = resp.clone();
+            caches.open(SW_CACHE_SHELL).then((c) => c.put(req, copy));
+          }
+          return resp;
+        }).catch(() => cached);
+        return cached || net;
+      })
+    );
+    return;
+  }
+
+  // 页面导航：2.5 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetchWithTimeout(req, 2500).then((resp) => {
+        if (resp && resp.ok) {
+          if (url.pathname === '/' || url.pathname === '/index.html') {
+            const copy = resp.clone();
+            caches.open(SW_CACHE_SHELL).then((c) => c.put('/', copy));
+          } else if (url.pathname === '/book') {
+            const copy = resp.clone();
+            caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
+          }
+        }
+        return resp;
+      }).catch(async () => {
+        if (url.pathname === '/cache' || url.pathname === '/cache-shell' || url.pathname === '/read') {
+          const shell = await caches.match('/cache-shell');
+          if (shell) return shell;
+        }
+        if (url.pathname === '/book') {
+          const cachedToc = await caches.match(req);
+          if (cachedToc) return cachedToc;
+        }
+        const home = await caches.match('/');
+        if (home) return home;
+        return new Response('<h3>当前离线，请联网后打开一次书架以激活离线缓存</h3>', {
+          status: 503,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        });
+      })
+    );
+    return;
+  }
+
+  // 书架与目录列表 API：3 秒网络优先，离线回退缓存
+  if (url.pathname === '/api/books' || url.pathname === '/api/book') {
+    event.respondWith(
+      fetchWithTimeout(req, 3000).then((resp) => {
+        if (resp && resp.ok) {
+          const copy = resp.clone();
+          caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
+        }
+        return resp;
+      }).catch(() => caches.match(req))
+    );
+  }
+});
+"""
+
+
+READER_THEME_BOOT_SCRIPT = """<script>
+(function(){
+  var THEMES = { paper: '#f6f1e7', green: '#cce8cf', light: '#ffffff', oled: '#000000' };
+  try {
+    var raw = localStorage.getItem('ncr_offline_settings_v1');
+    var s = raw ? JSON.parse(raw) : {};
+    var theme = s.theme;
+    if (!theme || !THEMES[theme]) {
+      theme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
+    }
+    document.documentElement.setAttribute('data-reader-theme', theme);
+    window.__NCR_READER_THEME_COLOR__ = THEMES[theme];
+  } catch (e) {}
+})();
+</script>"""
+
+
+READER_STYLES = """
+  html[data-reader-theme="paper"] body.ncr-reader-active {
+    --bg: #f6f1e7; --text: #2b241d; --muted: #7c6f5e; --bar-bg: rgba(240, 232, 217, 0.94);
+    --card: #efe7d8; --border: rgba(90,72,48,0.14); --accent: #9a5b13; --btn: #e8decb;
+  }
+  html[data-reader-theme="green"] body.ncr-reader-active {
+    --bg: #cce8cf; --text: #1e3322; --muted: #4d6b53; --bar-bg: rgba(193, 226, 197, 0.94);
+    --card: #bfe0c3; --border: rgba(30,51,34,0.14); --accent: #1b6b3a; --btn: #b5dbb9;
+  }
+  html[data-reader-theme="light"] body.ncr-reader-active {
+    --bg: #ffffff; --text: #1c1c1e; --muted: #6e6e73; --bar-bg: rgba(247, 247, 249, 0.94);
+    --card: #f2f2f7; --border: rgba(0,0,0,0.10); --accent: #0066cc; --btn: #ebebf0;
+  }
+  html[data-reader-theme="oled"] body.ncr-reader-active {
+    --bg: #000000; --text: #b8b8be; --muted: #73737a; --bar-bg: rgba(20, 20, 22, 0.94);
+    --card: #161618; --border: rgba(255,255,255,0.12); --accent: #5ea1ff; --btn: #222226;
+  }
+  body.ncr-reader-active {
+    background: var(--bg); color: var(--text);
+    font-family: var(--reader-font, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif);
+    min-height: 100vh;
+    padding: calc(env(safe-area-inset-top, 0px) + 12px) calc(env(safe-area-inset-right, 0px) + 20px) calc(env(safe-area-inset-bottom, 0px) + 40px) calc(env(safe-area-inset-left, 0px) + 20px);
+    transition: background-color 0.16s ease, color 0.16s ease;
+  }
+  body.ncr-reader-active #bookshelf-root { display: none !important; }
+  #ncr-reader-root { display: none; }
+  body.ncr-reader-active #ncr-reader-root { display: block; }
+  #ncr-reader-root .status-line {
+    display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    font-size: 12px; color: var(--muted); opacity: 0.85; margin-bottom: 14px;
+    white-space: nowrap; overflow: hidden;
+  }
+  #ncr-reader-root .status-line .book-name { overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  #ncr-reader-root .status-right { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  #ncr-reader-root .cache-pill {
+    font-size: 11px; padding: 1px 6px; border-radius: 5px;
+    background: rgba(128,128,128,0.12); color: var(--muted);
+  }
+  #ncr-reader-root .cache-pill.ready { color: var(--accent); background: rgba(154, 91, 19, 0.10); }
+  #ncr-reader-root h1 {
+    font-size: calc(var(--reader-fs, 19px) + 5px); line-height: 1.38; margin: 0 0 20px;
+    padding-bottom: 12px; border-bottom: 1px solid var(--border); font-weight: 700;
+    word-break: break-word;
+  }
+  #ncr-reader-root article p {
+    font-size: var(--reader-fs, 19px); line-height: 1.85; text-indent: 2em;
+    margin: 0 0 0.95em; text-align: justify; word-break: break-word;
+  }
+  #ncr-reader-root .offline-empty {
+    padding: 28px 16px; text-align: center; color: var(--muted); font-size: 15px; line-height: 1.7;
+  }
+  #r-tail-spacer { height: 0px; width: 100%; }
+  #ncr-reader-root .nav-row {
+    display: flex; gap: 10px; margin-top: 28px; padding-top: 18px;
+    border-top: 1px solid var(--border);
+  }
+  #ncr-reader-root .nav-btn {
+    flex: 1; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 11px; border: 1px solid var(--border); background: var(--btn);
+    color: var(--text); text-decoration: none; font-size: 15px; font-weight: 600; cursor: pointer;
+  }
+  #ncr-reader-root .nav-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  #ncr-reader-root .nav-btn.disabled { opacity: 0.38; pointer-events: none; }
+
+  .r-topbar, .r-bottombar {
+    position: fixed; left: 0; right: 0; z-index: 50;
+    background: var(--bar-bg);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    transition: transform 0.22s ease, opacity 0.2s ease;
+    opacity: 0; pointer-events: none;
+  }
+  .r-topbar {
+    top: 0; border-bottom: 1px solid var(--border);
+    padding: calc(env(safe-area-inset-top, 0px) + 8px) calc(env(safe-area-inset-right, 0px) + 12px) 10px calc(env(safe-area-inset-left, 0px) + 12px);
+    transform: translateY(-100%);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .r-topbar.visible { transform: translateY(0); opacity: 1; pointer-events: auto; }
+  .r-topbar-title {
+    flex: 1; min-width: 0; text-align: center; font-size: 14px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .r-bottombar {
+    bottom: 0; border-top: 1px solid var(--border);
+    padding: 10px calc(env(safe-area-inset-right, 0px) + 12px) calc(env(safe-area-inset-bottom, 0px) + 10px) calc(env(safe-area-inset-left, 0px) + 12px);
+    transform: translateY(100%);
+    display: flex; gap: 8px; align-items: center;
+  }
+  .r-bottombar.visible { transform: translateY(0); opacity: 1; pointer-events: auto; }
+  .tb-btn {
+    display: inline-flex; align-items: center; justify-content: center; min-height: 36px;
+    padding: 0 11px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--btn); color: var(--text); text-decoration: none; font-size: 13px; font-weight: 600;
+    white-space: nowrap; cursor: pointer;
+  }
+  .tb-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .tb-btn.disabled { opacity: 0.38; pointer-events: none; }
+  .r-bottombar .tb-btn { flex: 1; min-height: 40px; font-size: 14px; }
+
+  .r-sheet {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
+    background: var(--card); border-top: 1px solid var(--border);
+    border-radius: 18px 18px 0 0;
+    padding: 16px calc(env(safe-area-inset-right, 0px) + 16px) calc(env(safe-area-inset-bottom, 0px) + 18px) calc(env(safe-area-inset-left, 0px) + 16px);
+    transform: translateY(110%); transition: transform 0.22s ease;
+    box-shadow: 0 -8px 28px rgba(0,0,0,0.16);
+    max-width: 720px; margin: 0 auto;
+  }
+  .r-sheet.visible { transform: translateY(0); }
+  .sheet-head {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 14px; font-size: 15px; font-weight: 700;
+  }
+  .sheet-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px; font-size: 14px;
+  }
+  .sheet-row:last-child { margin-bottom: 0; }
+  .sheet-label { color: var(--muted); flex-shrink: 0; }
+  .seg-group { display: flex; gap: 6px; flex: 1; justify-content: flex-end; flex-wrap: wrap; align-items: center; }
+  .seg-btn {
+    min-height: 34px; padding: 0 11px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--btn); color: var(--text);
+    font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .seg-btn.active { background: var(--accent); color: #fff; border-color: transparent; }
+  .fs-val { min-width: 44px; text-align: center; font-weight: 700; font-size: 14px; line-height: 34px; }
+  .cache-stat-txt { font-size: 12px; color: var(--muted); margin-right: 4px; }
+
+  .r-toast {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 74px);
+    transform: translateX(-50%) translateY(10px); opacity: 0; pointer-events: none;
+    background: rgba(28, 28, 30, 0.88); color: #fff; padding: 8px 15px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; z-index: 80; transition: opacity 0.2s, transform 0.2s;
+    white-space: nowrap; max-width: 86vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  .r-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+"""
+
+
+def render_reader_body_markup(
+    book_title: str = "",
+    chapter_title: str = "",
+    chapter_url: str = "",
+    paragraphs_html: str = "",
+    prev_href: str = "",
+    next_href: str = "",
+    toc_href: str = "/",
+    progress_text: str = "",
+) -> str:
+    esc = html.escape
+    prev_foot = (
+        f'<a id="r-foot-prev" class="nav-btn" data-nav="prev" href="{esc(prev_href)}">上一章</a>'
+        if prev_href
+        else '<a id="r-foot-prev" class="nav-btn disabled" data-nav="prev" href="#" aria-disabled="true">上一章</a>'
+    )
+    next_foot = (
+        f'<a id="r-foot-next" class="nav-btn primary" data-nav="next" href="{esc(next_href)}">下一章</a>'
+        if next_href
+        else '<a id="r-foot-next" class="nav-btn disabled" data-nav="next" href="#" aria-disabled="true">已到缓存末章</a>'
+    )
+    return f"""  <div id="ncr-reader-root">
+    <header class="r-topbar" id="r-topbar">
+      <a class="tb-btn" id="r-home-btn" href="/?home=1" data-go-home="1">← 书架</a>
+      <div class="r-topbar-title" id="r-topbar-title">{esc(chapter_title)}</div>
+      <a class="tb-btn" id="r-origin-link" href="{esc(chapter_url or '#')}" target="_blank" rel="noopener noreferrer">原站</a>
+    </header>
+
+    <main class="wrap" id="r-main">
+      <div class="status-line">
+        <span class="book-name" id="r-book-name">{esc(book_title)}</span>
+        <span class="status-right">
+          <span class="cache-pill" id="r-cache-badge"></span>
+          <span id="r-progress-text">{esc(progress_text)}</span>
+        </span>
+      </div>
+      <h1 id="r-title">{esc(chapter_title)}</h1>
+      <article id="r-content">{paragraphs_html}</article>
+      <div id="r-tail-spacer"></div>
+      <div class="nav-row">
+        {prev_foot}
+        <a id="r-foot-toc" class="nav-btn" href="{esc(toc_href)}">目录</a>
+        {next_foot}
+      </div>
+    </main>
+
+    <footer class="r-bottombar" id="r-bottombar">
+      <a id="r-bar-prev" class="tb-btn{' disabled' if not prev_href else ''}" data-nav="prev" href="{esc(prev_href or '#')}">上一章</a>
+      <a id="r-bar-toc" class="tb-btn" href="{esc(toc_href)}">目录</a>
+      <button id="r-bar-settings" type="button" class="tb-btn">设置</button>
+      <a id="r-bar-next" class="tb-btn primary{' disabled' if not next_href else ''}" data-nav="next" href="{esc(next_href or '#')}">下一章</a>
+    </footer>
+
+    <section class="r-sheet" id="r-sheet" aria-hidden="true">
+      <div class="sheet-head">
+        <span>阅读设置</span>
+        <button type="button" class="seg-btn" id="r-sheet-close">完成</button>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">主题配色</span>
+        <div class="seg-group" id="r-theme-group">
+          <button type="button" class="seg-btn" data-set-theme="paper">羊皮纸</button>
+          <button type="button" class="seg-btn" data-set-theme="green">豆沙绿</button>
+          <button type="button" class="seg-btn" data-set-theme="light">纯净白</button>
+          <button type="button" class="seg-btn" data-set-theme="oled">OLED 黑</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">字号大小</span>
+        <div class="seg-group">
+          <button type="button" class="seg-btn" id="r-fs-dec">A-</button>
+          <span class="fs-val" id="r-fs-val">19px</span>
+          <button type="button" class="seg-btn" id="r-fs-inc">A+</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">字体风格</span>
+        <div class="seg-group" id="r-font-group">
+          <button type="button" class="seg-btn" data-set-font="sans">黑体</button>
+          <button type="button" class="seg-btn" data-set-font="serif">宋体</button>
+          <button type="button" class="seg-btn" data-set-font="kai">楷体</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">预缓章数</span>
+        <div class="seg-group" id="r-prefetch-group">
+          <button type="button" class="seg-btn" data-set-prefetch="5">5章</button>
+          <button type="button" class="seg-btn" data-set-prefetch="10">10章</button>
+          <button type="button" class="seg-btn" data-set-prefetch="20">20章</button>
+          <button type="button" class="seg-btn" data-set-prefetch="30">30章</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">本地缓存</span>
+        <div class="seg-group">
+          <span class="cache-stat-txt" id="r-local-stat">--</span>
+          <button type="button" class="seg-btn" id="r-cache-now">补齐缓存</button>
+          <button type="button" class="seg-btn" id="r-cache-clear">清空</button>
+        </div>
+      </div>
+      <div class="sheet-row">
+        <span class="sheet-label">点击翻屏</span>
+        <div class="seg-group">
+          <button type="button" class="seg-btn" id="r-tap-toggle">已开启</button>
+        </div>
+      </div>
+    </section>
+  </div>
+  <div class="r-toast" id="r-toast"></div>"""
+
+
+READER_CORE_SCRIPT = """<script>
+(function(){
+  var LAST_KEY = 'ncr_pwa_last_view_v1';
+  var SESS_KEY = 'ncr_pwa_session_v1';
+  var SETTINGS_KEY = 'ncr_offline_settings_v1';
+  var SCROLL_KEY = 'ncr_offline_scroll_v1';
+
+  var THEME_COLORS = { paper: '#f6f1e7', green: '#cce8cf', light: '#ffffff', oled: '#000000' };
+  var FONTS = {
+    sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    serif: '"Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", Georgia, serif',
+    kai: '"Kaiti SC", "STKaiti", "KaiTi", "BiauKai", serif'
+  };
+
+  var state = window.__NCR_INITIAL_CHAPTER__ || { is_shell: true };
+  var embeddedMode = !!window.__NCR_EMBEDDED_READER__;
+  var prefetchCache = new Map();
+  var batchInFlight = '';
+  var loadingChapter = false;
+  var barsVisible = false;
+  var sheetVisible = false;
+  var toastTimer = null;
+  var scrollSaveTimer = null;
+
+  var elHomeBtn = document.getElementById('r-home-btn');
+  var elTopbar = document.getElementById('r-topbar');
+  var elBottombar = document.getElementById('r-bottombar');
+  var elSheet = document.getElementById('r-sheet');
+  var elTopTitle = document.getElementById('r-topbar-title');
+  var elOriginLink = document.getElementById('r-origin-link');
+  var elBookName = document.getElementById('r-book-name');
+  var elCacheBadge = document.getElementById('r-cache-badge');
+  var elProgressText = document.getElementById('r-progress-text');
+  var elTitle = document.getElementById('r-title');
+  var elContent = document.getElementById('r-content');
+  var elTailSpacer = document.getElementById('r-tail-spacer');
+  var elFootPrev = document.getElementById('r-foot-prev');
+  var elFootToc = document.getElementById('r-foot-toc');
+  var elFootNext = document.getElementById('r-foot-next');
+  var elBarPrev = document.getElementById('r-bar-prev');
+  var elBarToc = document.getElementById('r-bar-toc');
+  var elBarNext = document.getElementById('r-bar-next');
+  var elLocalStat = document.getElementById('r-local-stat');
+  var elToast = document.getElementById('r-toast');
+
+  function isReaderActive() {
+    return document.body.classList.contains('ncr-reader-active');
+  }
+
+  function loadSettings() {
+    var defTheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
+    var base = { theme: defTheme, fontSize: 19, fontFamily: 'sans', tapToPage: true, prefetchCount: 10 };
+    try {
+      var raw = localStorage.getItem(SETTINGS_KEY);
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          if (THEME_COLORS[parsed.theme]) base.theme = parsed.theme;
+          if (typeof parsed.fontSize === 'number') base.fontSize = Math.max(15, Math.min(28, Math.round(parsed.fontSize)));
+          if (FONTS[parsed.fontFamily]) base.fontFamily = parsed.fontFamily;
+          if (typeof parsed.tapToPage === 'boolean') base.tapToPage = parsed.tapToPage;
+          if (typeof parsed.prefetchCount === 'number' && [5, 10, 20, 30].indexOf(parsed.prefetchCount) >= 0) {
+            base.prefetchCount = parsed.prefetchCount;
+          }
+        }
+      }
+    } catch (e) {}
+    return base;
+  }
+
+  var settings = loadSettings();
+
+  function saveSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {}
+  }
+
+  function applySettings() {
+    document.documentElement.setAttribute('data-reader-theme', settings.theme);
+    document.documentElement.style.setProperty('--reader-fs', settings.fontSize + 'px');
+    document.documentElement.style.setProperty('--reader-font', FONTS[settings.fontFamily] || FONTS.sans);
+    if (isReaderActive()) {
+      var meta = document.getElementById('ncr-theme-color');
+      if (meta && THEME_COLORS[settings.theme]) meta.setAttribute('content', THEME_COLORS[settings.theme]);
+    }
+    var fsVal = document.getElementById('r-fs-val');
+    if (fsVal) fsVal.textContent = settings.fontSize + 'px';
+    var tapBtn = document.getElementById('r-tap-toggle');
+    if (tapBtn) {
+      tapBtn.textContent = settings.tapToPage ? '已开启' : '已关闭';
+      tapBtn.classList.toggle('active', !!settings.tapToPage);
+    }
+    document.querySelectorAll('[data-set-theme]').forEach(function(b) {
+      b.classList.toggle('active', b.getAttribute('data-set-theme') === settings.theme);
+    });
+    document.querySelectorAll('[data-set-font]').forEach(function(b) {
+      b.classList.toggle('active', b.getAttribute('data-set-font') === settings.fontFamily);
+    });
+    document.querySelectorAll('[data-set-prefetch]').forEach(function(b) {
+      b.classList.toggle('active', Number(b.getAttribute('data-set-prefetch')) === settings.prefetchCount);
+    });
+  }
+
+  function showToast(msg) {
+    if (!elToast) return;
+    elToast.textContent = msg;
+    elToast.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() { elToast.classList.remove('show'); }, 1800);
+  }
+
+  function setBars(visible) {
+    barsVisible = !!visible;
+    elTopbar.classList.toggle('visible', barsVisible);
+    elBottombar.classList.toggle('visible', barsVisible);
+    if (!barsVisible) setSheet(false);
+    if (barsVisible) updateLocalStats();
+  }
+
+  function setSheet(visible) {
+    sheetVisible = !!visible;
+    elSheet.classList.toggle('visible', sheetVisible);
+    elSheet.setAttribute('aria-hidden', sheetVisible ? 'false' : 'true');
+    if (sheetVisible) updateLocalStats();
+  }
+
+  function cachePageHref(chUrl) {
+    return '/cache?url=' + encodeURIComponent(chUrl);
+  }
+
+  function recordLastView() {
+    if (!state || state.is_shell || !state.chapter_url) return;
+    try {
+      sessionStorage.setItem(SESS_KEY, '1');
+      localStorage.setItem(LAST_KEY, JSON.stringify({
+        type: 'cache',
+        url: cachePageHref(state.chapter_url),
+        bookKey: state.book_key,
+        chapterTitle: state.chapter_title,
+        ts: Date.now()
+      }));
+    } catch (e) {}
+  }
+
+  function loadScrollMap() {
+    try {
+      var raw = localStorage.getItem(SCROLL_KEY);
+      var map = raw ? JSON.parse(raw) : {};
+      return (map && typeof map === 'object') ? map : {};
+    } catch (e) { return {}; }
+  }
+
+  function saveScrollPos(immediate) {
+    if (!isReaderActive() || !state || state.is_shell || !state.chapter_url) return;
+    var doSave = function() {
+      try {
+        var map = loadScrollMap();
+        map[state.chapter_url] = { y: Math.max(0, Math.round(window.scrollY || 0)), ts: Date.now() };
+        var keys = Object.keys(map);
+        if (keys.length > 40) {
+          keys.sort(function(a, b) { return (map[a].ts || 0) - (map[b].ts || 0); });
+          for (var i = 0; i < keys.length - 40; i++) delete map[keys[i]];
+        }
+        localStorage.setItem(SCROLL_KEY, JSON.stringify(map));
+      } catch (e) {}
+    };
+    if (immediate) {
+      if (scrollSaveTimer) { clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }
+      doSave();
+      return;
+    }
+    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+    scrollSaveTimer = setTimeout(doSave, 240);
+  }
+
+  function restoreInitialScroll() {
+    if (!state || !state.chapter_url) return;
+    var map = loadScrollMap();
+    var rec = map[state.chapter_url];
+    if (rec && rec.y > 40) {
+      requestAnimationFrame(function() {
+        window.scrollTo(0, rec.y);
+      });
+    }
+  }
+
+  function reportProgress(data) {
+    if (!data || !data.book_key || !data.chapter_url) return;
+    var store = window.NCR_OFFLINE;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      if (store) store.queueProgress(data.book_key, data.chapter_title, data.chapter_url);
+      return;
+    }
+    var doFetch = store && store.fetchWithTimeout ? store.fetchWithTimeout : fetch;
+    doFetch('/api/progress', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      keepalive: true,
+      body: JSON.stringify({
+        book_key: data.book_key,
+        chapter_title: data.chapter_title,
+        chapter_url: data.chapter_url
+      })
+    }, 4000).then(function(r) {
+      if (!r || !r.ok) {
+        if (store) store.queueProgress(data.book_key, data.chapter_title, data.chapter_url);
+      } else if (store) {
+        store.flushProgressQueue();
+      }
+    }).catch(function() {
+      if (store) store.queueProgress(data.book_key, data.chapter_title, data.chapter_url);
+    });
+  }
+
+  function setNavBtn(el, targetUrl, disabledText, enabledText) {
+    if (!el) return;
+    if (targetUrl) {
+      el.setAttribute('href', cachePageHref(targetUrl));
+      el.classList.remove('disabled');
+      el.removeAttribute('aria-disabled');
+      if (enabledText) el.textContent = enabledText;
+    } else {
+      el.setAttribute('href', '#');
+      el.classList.add('disabled');
+      el.setAttribute('aria-disabled', 'true');
+      if (disabledText) el.textContent = disabledText;
+    }
+  }
+
+  function updateLocalStats() {
+    var store = window.NCR_OFFLINE;
+    if (!store) return;
+    store.getStats().then(function(st) {
+      if (elLocalStat) elLocalStat.textContent = '共 ' + (st.total || 0) + ' 章';
+    });
+  }
+
+  function updateAheadBadge(aheadCount) {
+    if (!elCacheBadge) return;
+    if (!state || state.is_shell || !state.chapter_url) {
+      elCacheBadge.textContent = '';
+      elCacheBadge.classList.remove('ready');
+      return;
+    }
+    if (!state.next_cached_url) {
+      elCacheBadge.textContent = '末章已缓存';
+      elCacheBadge.classList.add('ready');
+    } else if (aheadCount > 0) {
+      elCacheBadge.textContent = '已预缓 ' + aheadCount + ' 章';
+      elCacheBadge.classList.add('ready');
+    } else {
+      elCacheBadge.textContent = '仅本章';
+      elCacheBadge.classList.remove('ready');
+    }
+  }
+
+  function ensureAheadCached(forceToast) {
+    var store = window.NCR_OFFLINE;
+    if (!store || !state || state.is_shell || !state.chapter_url) return Promise.resolve();
+    var targetAhead = settings.prefetchCount || 10;
+    return store.countAhead(state.chapter_url, targetAhead).then(function(info) {
+      updateAheadBadge(info.count);
+      if (info.count >= targetAhead || !info.nextMissingUrl) {
+        if (forceToast) {
+          showToast(info.count > 0 ? ('后续 ' + info.count + ' 章已在本地缓存') : '已到缓存末章');
+        }
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (forceToast) showToast('当前离线，本地已预缓 ' + info.count + ' 章');
+        return;
+      }
+      var missingUrl = info.nextMissingUrl;
+      var needed = Math.max(1, targetAhead - info.count);
+      if (batchInFlight === missingUrl) return;
+      batchInFlight = missingUrl;
+      var apiUrl = '/api/cache/batch?url=' + encodeURIComponent(missingUrl) + '&count=' + needed + '&include_start=1&sync=0';
+      return store.fetchWithTimeout(apiUrl, {}, 10000)
+        .then(function(r) { return (r && r.ok) ? r.json() : null; })
+        .then(function(res) {
+          if (batchInFlight === missingUrl) batchInFlight = '';
+          if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
+            res.chapters.forEach(function(ch) {
+              if (prefetchCache.size >= 30) {
+                var fk = prefetchCache.keys().next().value;
+                prefetchCache.delete(fk);
+              }
+              prefetchCache.set(ch.chapter_url, ch);
+            });
+            return store.saveChapters(res.chapters).then(function() {
+              return store.countAhead(state.chapter_url, targetAhead).then(function(after) {
+                updateAheadBadge(after.count);
+                updateLocalStats();
+                if (forceToast) showToast('已预缓后续 ' + after.count + ' 章');
+              });
+            });
+          } else if (forceToast) {
+            showToast('暂无更多可预缓章节');
+          }
+        })
+        .catch(function() {
+          if (batchInFlight === missingUrl) batchInFlight = '';
+          if (forceToast) showToast('网络不佳，未能补齐后续缓存');
+        });
+    });
+  }
+
+  function renderChapter(data, opts) {
+    opts = opts || {};
+    state = data;
+    document.title = data.chapter_title + ' - 离线阅读';
+    elTopTitle.textContent = data.chapter_title;
+    elBookName.textContent = data.book_title;
+    elProgressText.textContent = '离线 ' + data.chapter_index + '/' + data.total_cached + ' 章';
+    elTitle.textContent = data.chapter_title;
+    elOriginLink.setAttribute('href', data.chapter_url || '#');
+    elFootToc.setAttribute('href', data.toc_href || '/?home=1');
+    elBarToc.setAttribute('href', data.toc_href || '/?home=1');
+
+    var frag = document.createDocumentFragment();
+    (data.paragraphs || []).forEach(function(line) {
+      var p = document.createElement('p');
+      p.textContent = line;
+      frag.appendChild(p);
+    });
+    elContent.innerHTML = '';
+    elContent.appendChild(frag);
+    elTailSpacer.style.height = '0px';
+
+    setNavBtn(elFootPrev, data.prev_cached_url, '上一章', '上一章');
+    setNavBtn(elBarPrev, data.prev_cached_url, '上一章', '上一章');
+    setNavBtn(elFootNext, data.next_cached_url, '已到缓存末章', '下一章');
+    setNavBtn(elBarNext, data.next_cached_url, '末章', '下一章');
+
+    setBars(false);
+    if (!opts.keepScroll) {
+      window.scrollTo(0, 0);
+    } else {
+      restoreInitialScroll();
+    }
+    if (!embeddedMode && window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', cachePageHref(data.chapter_url));
+    }
+    recordLastView();
+    if (!opts.keepScroll) saveScrollPos(true);
+    if (window.NCR_OFFLINE) {
+      window.NCR_OFFLINE.saveChapters([data]);
+    }
+    if (opts.reportRemote) {
+      reportProgress(data);
+    }
+    ensureAheadCached(false);
+  }
+
+  function renderOfflineUnavailable(msg) {
+    state = { is_shell: true };
+    elTopTitle.textContent = '暂无本地缓存';
+    elBookName.textContent = '离线模式';
+    elProgressText.textContent = '';
+    elTitle.textContent = '无法加载章节';
+    elContent.innerHTML = '<div class="offline-empty">' + (msg || '当前网络异常，且本地暂未缓存该章节。请联网后打开一次书架或章节以完成本地缓存。') + '</div>';
+    setNavBtn(elFootPrev, '', '上一章', '上一章');
+    setNavBtn(elBarPrev, '', '上一章', '上一章');
+    setNavBtn(elFootNext, '', '已到缓存末章', '下一章');
+    setNavBtn(elBarNext, '', '末章', '下一章');
+    setBars(true);
+  }
+
+  function switchChapter(dir) {
+    if (loadingChapter || !state || state.is_shell) return;
+    var targetUrl = dir === 'prev' ? state.prev_cached_url : state.next_cached_url;
+    if (!targetUrl) {
+      showToast(dir === 'prev' ? '已经是缓存首章' : '已到缓存末章');
+      return;
+    }
+    if (prefetchCache.has(targetUrl)) {
+      var memCached = prefetchCache.get(targetUrl);
+      prefetchCache.delete(targetUrl);
+      renderChapter(memCached, { reportRemote: true });
+      return;
+    }
+    var store = window.NCR_OFFLINE;
+    var idbPromise = store ? store.getChapter(targetUrl) : Promise.resolve(null);
+    idbPromise.then(function(localCh) {
+      if (localCh && localCh.chapter_url) {
+        renderChapter(localCh, { reportRemote: true });
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        showToast('当前离线，该章尚未本地缓存');
+        return;
+      }
+      loadingChapter = true;
+      var cnt = (settings.prefetchCount || 10) + 1;
+      var batchUrl = '/api/cache/batch?url=' + encodeURIComponent(targetUrl) + '&count=' + cnt + '&include_start=1&sync=1';
+      var fetchFn = store && store.fetchWithTimeout ? store.fetchWithTimeout : fetch;
+      fetchFn(batchUrl, {}, 8000)
+        .then(function(r) {
+          if (!r || !r.ok) throw new Error('HTTP ' + (r ? r.status : 0));
+          return r.json();
+        })
+        .then(function(res) {
+          loadingChapter = false;
+          if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
+            if (store) store.saveChapters(res.chapters);
+            for (var i = 1; i < res.chapters.length; i++) {
+              prefetchCache.set(res.chapters[i].chapter_url, res.chapters[i]);
+            }
+            renderChapter(res.chapters[0], { reportRemote: false });
+          } else {
+            showToast('章节加载失败，请稍后重试');
+          }
+        })
+        .catch(function() {
+          loadingChapter = false;
+          showToast('网络不佳，未能加载下一章');
+        });
+    });
+  }
+
+  function collectTextLineRects() {
+    var rects = [];
+    if (!elContent || !document.createRange) return rects;
+    var walker = document.createTreeWalker(elContent, NodeFilter.SHOW_TEXT, null);
+    var node;
+    var range = document.createRange();
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      range.selectNodeContents(node);
+      var list = range.getClientRects();
+      for (var i = 0; i < list.length; i++) {
+        var r = list[i];
+        if (r.height > 4 && r.width > 1) {
+          rects.push({ top: r.top, bottom: r.bottom });
+        }
+      }
+    }
+    rects.sort(function(a, b) { return a.top - b.top; });
+    var merged = [];
+    for (var j = 0; j < rects.length; j++) {
+      var cur = rects[j];
+      if (!merged.length || Math.abs(cur.top - merged[merged.length - 1].top) > 6) {
+        merged.push({ top: cur.top, bottom: cur.bottom });
+      } else {
+        merged[merged.length - 1].bottom = Math.max(merged[merged.length - 1].bottom, cur.bottom);
+      }
+    }
+    return merged;
+  }
+
+  function pageScroll(direction) {
+    var h = window.innerHeight || document.documentElement.clientHeight || 640;
+    var visibleTop = 18;
+    var visibleBottom = h - 18;
+    var lines = collectTextLineRects();
+    var curScroll = window.scrollY || 0;
+    var maxScroll = Math.max(0, (document.documentElement.scrollHeight || 0) - h);
+    var nearBottom = curScroll >= maxScroll - 16;
+
+    if (direction > 0) {
+      if (nearBottom) {
+        switchChapter('next');
+        return;
+      }
+      var targetLine = null;
+      for (var i = 0; i < lines.length; i++) {
+        var r = lines[i];
+        if (r.top < visibleBottom && r.bottom > visibleBottom - 2) {
+          targetLine = r;
+          break;
+        }
+      }
+      if (!targetLine) {
+        for (var k = lines.length - 1; k >= 0; k--) {
+          var r2 = lines[k];
+          if (r2.top >= visibleTop && r2.bottom <= visibleBottom + 2) {
+            targetLine = r2;
+            break;
+          }
+        }
+      }
+      var delta = targetLine
+        ? Math.round(targetLine.top - visibleTop)
+        : Math.round(visibleBottom - visibleTop - 24);
+      if (delta <= 12) {
+        window.scrollBy({ top: Math.max(60, Math.round(visibleBottom - visibleTop - 24)), behavior: 'smooth' });
+        return;
+      }
+      var neededScroll = curScroll + delta;
+      if (elTailSpacer && neededScroll > maxScroll) {
+        var curH = parseFloat(elTailSpacer.style.height) || 0;
+        elTailSpacer.style.height = Math.ceil(curH + (neededScroll - maxScroll)) + 'px';
+      }
+      window.scrollBy({ top: delta, behavior: 'smooth' });
+    } else {
+      if (curScroll <= 4) {
+        switchChapter('prev');
+        return;
+      }
+      var firstLine = null;
+      for (var m = 0; m < lines.length; m++) {
+        var r3 = lines[m];
+        if (r3.top >= Math.max(0, visibleTop - 5) && r3.bottom <= visibleBottom + 2) {
+          firstLine = r3;
+          break;
+        }
+      }
+      var deltaUp = firstLine
+        ? -Math.round(visibleBottom - firstLine.bottom)
+        : -Math.round(visibleBottom - visibleTop - 24);
+      window.scrollBy({
+        top: deltaUp < -12 ? deltaUp : -Math.round(visibleBottom - visibleTop - 24),
+        behavior: 'smooth'
+      });
+    }
+  }
+
+  function openOfflineTarget(bookKey, chapterUrl) {
+    var store = window.NCR_OFFLINE;
+    document.body.classList.add('ncr-reader-active');
+    applySettings();
+    if (!store) {
+      renderOfflineUnavailable();
+      return Promise.resolve(false);
+    }
+    var lookup = chapterUrl
+      ? store.getChapter(chapterUrl).then(function(ch) {
+          return ch || (bookKey ? store.getLatestChapterForBook(bookKey) : null);
+        })
+      : (bookKey ? store.getLatestChapterForBook(bookKey) : Promise.resolve(null));
+
+    return lookup.then(function(ch) {
+      if (ch && ch.chapter_url) {
+        renderChapter(ch, { keepScroll: true, reportRemote: true });
+        showToast('正在阅读本地缓存章节');
+        return true;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false && (chapterUrl || bookKey)) {
+        var apiUrl = chapterUrl
+          ? ('/api/cache/batch?url=' + encodeURIComponent(chapterUrl) + '&count=' + ((settings.prefetchCount || 10) + 1) + '&include_start=1&sync=1')
+          : '';
+        if (apiUrl) {
+          return store.fetchWithTimeout(apiUrl, {}, 6000)
+            .then(function(r) { return (r && r.ok) ? r.json() : null; })
+            .then(function(res) {
+              if (res && res.ok && Array.isArray(res.chapters) && res.chapters.length) {
+                store.saveChapters(res.chapters);
+                renderChapter(res.chapters[0], { keepScroll: true, reportRemote: false });
+                return true;
+              }
+              renderOfflineUnavailable();
+              return false;
+            })
+            .catch(function() {
+              renderOfflineUnavailable();
+              return false;
+            });
+        }
+      }
+      renderOfflineUnavailable();
+      return false;
+    });
+  }
+
+  function exitEmbeddedMode() {
+    saveScrollPos(true);
+    document.body.classList.remove('ncr-reader-active');
+    setBars(false);
+    var meta = document.getElementById('ncr-theme-color');
+    if (meta) {
+      var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      meta.setAttribute('content', dark ? '#0f0f11' : '#f6f1e7');
+    }
+    try { localStorage.setItem(LAST_KEY, JSON.stringify({ type: 'home', ts: Date.now() })); } catch (e) {}
+    if (typeof window.__NCR_REFRESH_BOOKSHELF__ === 'function') {
+      window.__NCR_REFRESH_BOOKSHELF__();
+    }
+  }
+
+  document.addEventListener('click', function(e) {
+    if (!isReaderActive()) return;
+    var target = e.target;
+    if (!target || !target.closest) return;
+
+    if (embeddedMode && target.closest('#r-home-btn')) {
+      e.preventDefault();
+      exitEmbeddedMode();
+      return;
+    }
+
+    var navEl = target.closest('[data-nav]');
+    if (navEl) {
+      e.preventDefault();
+      if (!navEl.classList.contains('disabled')) {
+        switchChapter(navEl.getAttribute('data-nav'));
+      }
+      return;
+    }
+
+    if (target.closest('#r-bar-settings')) {
+      setSheet(!sheetVisible);
+      return;
+    }
+    if (target.closest('#r-sheet-close')) {
+      setSheet(false);
+      return;
+    }
+
+    var themeBtn = target.closest('[data-set-theme]');
+    if (themeBtn) {
+      settings.theme = themeBtn.getAttribute('data-set-theme');
+      applySettings();
+      saveSettings();
+      return;
+    }
+    var fontBtn = target.closest('[data-set-font]');
+    if (fontBtn) {
+      settings.fontFamily = fontBtn.getAttribute('data-set-font');
+      applySettings();
+      saveSettings();
+      return;
+    }
+    var preBtn = target.closest('[data-set-prefetch]');
+    if (preBtn) {
+      settings.prefetchCount = Number(preBtn.getAttribute('data-set-prefetch')) || 10;
+      applySettings();
+      saveSettings();
+      ensureAheadCached(true);
+      return;
+    }
+    if (target.closest('#r-cache-now')) {
+      ensureAheadCached(true);
+      return;
+    }
+    if (target.closest('#r-cache-clear')) {
+      if (window.NCR_OFFLINE) {
+        window.NCR_OFFLINE.clearLocalCache().then(function() {
+          prefetchCache.clear();
+          updateAheadBadge(0);
+          updateLocalStats();
+          showToast('已清空本地章节缓存');
+        });
+      }
+      return;
+    }
+    if (target.closest('#r-fs-dec')) {
+      settings.fontSize = Math.max(15, settings.fontSize - 1);
+      applySettings();
+      saveSettings();
+      return;
+    }
+    if (target.closest('#r-fs-inc')) {
+      settings.fontSize = Math.min(28, settings.fontSize + 1);
+      applySettings();
+      saveSettings();
+      return;
+    }
+    if (target.closest('#r-tap-toggle')) {
+      settings.tapToPage = !settings.tapToPage;
+      applySettings();
+      saveSettings();
+      return;
+    }
+
+    if (target.closest('#r-topbar, #r-bottombar, #r-sheet, a, button, input, select')) {
+      return;
+    }
+
+    var sel = window.getSelection ? window.getSelection().toString() : '';
+    if (sel && sel.trim().length > 0) return;
+
+    if (sheetVisible) {
+      setSheet(false);
+      setBars(false);
+      return;
+    }
+    if (barsVisible) {
+      setBars(false);
+      return;
+    }
+
+    var h = window.innerHeight || document.documentElement.clientHeight || 640;
+    var ratio = e.clientY / Math.max(1, h);
+    if (!settings.tapToPage) {
+      setBars(true);
+      return;
+    }
+    if (ratio < 0.30) {
+      pageScroll(-1);
+    } else if (ratio <= 0.50) {
+      setBars(true);
+    } else {
+      pageScroll(1);
+    }
+  });
+
+  window.addEventListener('scroll', function() {
+    saveScrollPos(false);
+  }, { passive: true });
+
+  window.addEventListener('pagehide', function() {
+    saveScrollPos(true);
+    recordLastView();
+  });
+
+  document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'hidden') {
+      saveScrollPos(true);
+      recordLastView();
+    } else if (document.visibilityState === 'visible' && isReaderActive()) {
+      ensureAheadCached(false);
+    }
+  });
+
+  window.NCR_READER = {
+    openOfflineTarget: openOfflineTarget,
+    ensureAheadCached: ensureAheadCached
+  };
+
+  applySettings();
+  if (!embeddedMode) {
+    var qsParams = new URLSearchParams(window.location.search || '');
+    var qUrl = qsParams.get('url') || '';
+    var qKey = qsParams.get('key') || '';
+    if (state && !state.is_shell && (!qUrl || qUrl === state.chapter_url)) {
+      recordLastView();
+      restoreInitialScroll();
+      if (window.NCR_OFFLINE) window.NCR_OFFLINE.saveChapters([state]);
+      ensureAheadCached(false);
+    } else {
+      // 由 Service Worker 返回的 /cache-shell 或跨章离线唤醒
+      var targetUrl = qUrl;
+      var targetKey = qKey;
+      if (!targetUrl && !targetKey) {
+        try {
+          var lastRaw = localStorage.getItem(LAST_KEY);
+          var lastObj = lastRaw ? JSON.parse(lastRaw) : null;
+          if (lastObj) {
+            targetKey = lastObj.bookKey || '';
+            if (lastObj.url && lastObj.url.indexOf('url=') >= 0) {
+              targetUrl = new URLSearchParams(lastObj.url.split('?')[1] || '').get('url') || '';
+            }
+          }
+        } catch (e) {}
+      }
+      openOfflineTarget(targetKey, targetUrl);
+    }
+  }
 })();
 </script>"""
 
@@ -1091,7 +2653,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
             read_href = "/read?" + urllib.parse.urlencode({"key": b["book_key"]})
             toc_href = "/book?" + urllib.parse.urlencode({"key": b["book_key"]})
             actions_html = (
-                f'<a class="btn primary" href="{esc(read_href)}">继续阅读</a>'
+                f'<a class="btn primary js-read-btn" href="{esc(read_href)}" data-book-key="{esc(b["book_key"])}">继续阅读</a>'
                 f'<a class="btn" href="{esc(toc_href)}">离线目录 ({cache_count})</a>'
                 f'<a class="btn ghost" href="{esc(b["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站打开</a>'
                 f"{cat_btn}"
@@ -1104,7 +2666,7 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
 
         cards_html.append(
             f"""
-            <article class="book-card">
+            <article class="book-card" data-book-key="{esc(b["book_key"])}">
               <div class="card-top">
                 <div class="title-wrap">
                   <h2>{esc(b["book_title"])}</h2>
@@ -1135,12 +2697,31 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
         else "".join(cards_html)
     )
     notice_html = f'<div class="notice">{esc(notice)}</div>' if notice else ""
+    snap_books = (
+        [
+            {
+                "book_key": b["book_key"],
+                "book_title": b["book_title"],
+                "chapter_title": b["chapter_title"],
+                "chapter_url": b["chapter_url"],
+                "updated_at": b["updated_at"],
+                "cache_count": int(b.get("cache_count") or 0),
+            }
+            for b in books
+        ]
+        if not query
+        else None
+    )
+    snap_json = json.dumps(snap_books, ensure_ascii=False).replace("</", "<\\/")
+    reader_markup = render_reader_body_markup()
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 {PWA_META_COMMON}
+<meta name="theme-color" id="ncr-theme-color" content="#f6f1e7">
 {PWA_THEME_COLOR_AUTO}
+{READER_THEME_BOOT_SCRIPT}
 {PWA_HOME_BOOT_SCRIPT}
 <title>我的小说书架 - Novel Clean Reader</title>
 <style>
@@ -1190,32 +2771,236 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
     text-align: center; padding: 38px 18px; color: var(--muted); font-size: 14px;
     line-height: 1.7; background: var(--card); border-radius: 14px; border: 1px dashed var(--border);
   }}
+  .offline-banner {{
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(154, 91, 19, 0.10); border: 1px solid var(--border);
+    border-radius: 11px; padding: 10px 13px; margin-bottom: 12px; font-size: 13px; color: var(--text);
+  }}
+  .offline-banner.show {{ display: flex; }}
+  #ncr-boot-splash {{
+    display: none; position: fixed; inset: 0; z-index: 90;
+    background: var(--bg); color: var(--text);
+    align-items: center; justify-content: center; flex-direction: column; gap: 14px;
+    padding: 24px; text-align: center;
+  }}
+  #ncr-boot-splash.show {{ display: flex; }}
+{READER_STYLES}
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <h1>小说书架</h1>
-      <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
-    </header>
-    {notice_html}
-    <form class="search-bar" method="GET" action="/">
-      <input type="search" name="q" value="{esc(query)}" placeholder="搜索书名、章节或站点...">
-      <button type="submit" class="btn">搜索</button>
-    </form>
-    {empty_html}
-    <details class="add-box">
-      <summary>+ 手动添加网址到书架</summary>
-      <form class="add-grid" method="POST" action="/sync">
-        <input type="text" name="book_title" placeholder="书名（如：巫师之旅）" required>
-        <input type="text" name="chapter_title" placeholder="当前章节名（可选）">
-        <input type="url" name="chapter_url" placeholder="章节完整 URL（https://...）" required>
-        <input type="url" name="catalog_url" placeholder="目录页 URL（可选）">
-        <input type="text" name="site_name" placeholder="站点名称（如：69书吧）">
-        <button type="submit" class="btn primary">添加到书架</button>
-      </form>
-    </details>
+  <div id="ncr-boot-splash">
+    <div style="font-size:16px;font-weight:600;">正在恢复上次阅读...</div>
+    <button type="button" class="btn" id="ncr-boot-cancel">直接查看书架</button>
   </div>
+  <div id="bookshelf-root">
+    <div class="wrap">
+      <header>
+        <h1>小说书架</h1>
+        <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
+      </header>
+      <div class="offline-banner" id="ncr-offline-banner">
+        <span>当前处于离线/弱网模式，可点击「继续阅读」直接读取本地缓存章节。</span>
+      </div>
+      {notice_html}
+      <form class="search-bar" method="GET" action="/">
+        <input type="search" name="q" value="{esc(query)}" placeholder="搜索书名、章节或站点...">
+        <button type="submit" class="btn">搜索</button>
+      </form>
+      <div id="bookshelf-list">{empty_html}</div>
+      <details class="add-box">
+        <summary>+ 手动添加网址到书架</summary>
+        <form class="add-grid" method="POST" action="/sync">
+          <input type="text" name="book_title" placeholder="书名（如：巫师之旅）" required>
+          <input type="text" name="chapter_title" placeholder="当前章节名（可选）">
+          <input type="url" name="chapter_url" placeholder="章节完整 URL（https://...）" required>
+          <input type="url" name="catalog_url" placeholder="目录页 URL（可选）">
+          <input type="text" name="site_name" placeholder="站点名称（如：69书吧）">
+          <button type="submit" class="btn primary">添加到书架</button>
+        </form>
+      </details>
+    </div>
+  </div>
+{reader_markup}
+<script>
+window.__NCR_EMBEDDED_READER__ = true;
+window.__NCR_INITIAL_CHAPTER__ = {{ is_shell: true }};
+window.__NCR_INITIAL_BOOKS__ = {snap_json};
+</script>
+{OFFLINE_IDB_SCRIPT}
+{READER_CORE_SCRIPT}
+<script>
+(function(){{
+  var store = window.NCR_OFFLINE;
+  var splash = document.getElementById('ncr-boot-splash');
+  var cancelBtn = document.getElementById('ncr-boot-cancel');
+  var offlineBanner = document.getElementById('ncr-offline-banner');
+  var bootCancelled = false;
+
+  if (store && Array.isArray(window.__NCR_INITIAL_BOOKS__)) {{
+    store.saveBooksSnapshot(window.__NCR_INITIAL_BOOKS__);
+  }}
+
+  function hideSplash() {{
+    if (splash) splash.classList.remove('show');
+  }}
+
+  if (cancelBtn) {{
+    cancelBtn.addEventListener('click', function() {{
+      bootCancelled = true;
+      hideSplash();
+      try {{ localStorage.setItem('ncr_pwa_last_view_v1', JSON.stringify({{ type: 'home', ts: Date.now() }})); }} catch (e) {{}}
+    }});
+  }}
+
+  function applyLocalProgressToCards(remoteBooks) {{
+    var pending = store ? store.loadPendingMap() : {{}};
+    var byKey = {{}};
+    if (Array.isArray(remoteBooks)) {{
+      remoteBooks.forEach(function(b) {{ if (b && b.book_key) byKey[b.book_key] = b; }});
+    }}
+    document.querySelectorAll('.book-card[data-book-key]').forEach(function(card) {{
+      var bk = card.getAttribute('data-book-key');
+      var pEl = card.querySelector('.chapter-name');
+      if (!pEl) return;
+      var pend = pending[bk];
+      var rem = byKey[bk];
+      if (pend && pend.chapter_title) {{
+        pEl.textContent = '读至：' + pend.chapter_title;
+      }} else if (rem && rem.chapter_title) {{
+        pEl.textContent = '读至：' + rem.chapter_title;
+      }}
+    }});
+  }}
+
+  function refreshBookshelf() {{
+    if (!store) return;
+    applyLocalProgressToCards(null);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {{
+      if (offlineBanner) offlineBanner.classList.add('show');
+      return;
+    }}
+    store.flushProgressQueue().then(function() {{
+      return store.fetchWithTimeout('/api/books', {{}}, 3500);
+    }}).then(function(r) {{
+      return (r && r.ok) ? r.json() : null;
+    }}).then(function(res) {{
+      if (res && res.ok && Array.isArray(res.books)) {{
+        if (offlineBanner) offlineBanner.classList.remove('show');
+        store.saveBooksSnapshot(res.books);
+        applyLocalProgressToCards(res.books);
+      }}
+    }}).catch(function() {{
+      if (offlineBanner) offlineBanner.classList.add('show');
+    }});
+  }}
+
+  window.__NCR_REFRESH_BOOKSHELF__ = refreshBookshelf;
+
+  function openBookWithFallback(bookKey, fallbackUrl) {{
+    if (!store) {{
+      window.location.href = '/read?key=' + encodeURIComponent(bookKey);
+      return;
+    }}
+    var hasSW = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {{
+      if (hasSW) {{
+        window.location.href = '/cache-shell?key=' + encodeURIComponent(bookKey) + (fallbackUrl ? '&url=' + encodeURIComponent(fallbackUrl) : '');
+      }} else if (window.NCR_READER) {{
+        window.NCR_READER.openOfflineTarget(bookKey, fallbackUrl);
+      }}
+      return;
+    }}
+    store.fetchWithTimeout('/api/read-target?key=' + encodeURIComponent(bookKey), {{}}, 2200)
+      .then(function(r) {{ return (r && r.ok) ? r.json() : null; }})
+      .then(function(res) {{
+        if (bootCancelled) return;
+        if (res && res.ok && res.url) {{
+          if (res.mode === 'cache') {{
+            window.location.href = '/cache?url=' + encodeURIComponent(res.url);
+          }} else {{
+            window.location.href = res.url;
+          }}
+        }} else {{
+          hideSplash();
+          if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bookKey, fallbackUrl);
+        }}
+      }})
+      .catch(function() {{
+        if (bootCancelled) return;
+        hideSplash();
+        if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bookKey, fallbackUrl);
+      }});
+  }}
+
+  document.addEventListener('click', function(e) {{
+    var readBtn = e.target && e.target.closest ? e.target.closest('.js-read-btn') : null;
+    if (!readBtn) return;
+    var bk = readBtn.getAttribute('data-book-key');
+    if (!bk) return;
+    e.preventDefault();
+    openBookWithFallback(bk, '');
+  }});
+
+  // 冷启动恢复处理（不强行裸跳，断网自动回落本地缓存）
+  var bootTarget = window.__NCR_BOOT_TARGET__;
+  if (bootTarget) {{
+    if (bootTarget.type === 'cache') {{
+      var bk = bootTarget.bookKey || '';
+      var lastUrl = '';
+      if (bootTarget.url && bootTarget.url.indexOf('url=') >= 0) {{
+        lastUrl = new URLSearchParams(bootTarget.url.split('?')[1] || '').get('url') || '';
+      }}
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {{
+        if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
+      }} else {{
+        if (splash) splash.classList.add('show');
+        store.fetchWithTimeout('/api/read-target?key=' + encodeURIComponent(bk), {{}}, 2000)
+          .then(function(r) {{ return (r && r.ok) ? r.json() : null; }})
+          .then(function(res) {{
+            if (bootCancelled) return;
+            if (res && res.ok && res.mode === 'cache' && res.url) {{
+              window.location.replace('/cache?url=' + encodeURIComponent(res.url));
+            }} else {{
+              hideSplash();
+              if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
+            }}
+          }})
+          .catch(function() {{
+            if (bootCancelled) return;
+            hideSplash();
+            if (window.NCR_READER) window.NCR_READER.openOfflineTarget(bk, lastUrl);
+          }});
+      }}
+    }} else if (bootTarget.type === 'book' && bootTarget.url) {{
+      if (typeof navigator !== 'undefined' && navigator.onLine !== false) {{
+        if (splash) splash.classList.add('show');
+        store.fetchWithTimeout('/api/book?key=' + encodeURIComponent(bootTarget.bookKey || '') + '&lite=1', {{}}, 2000)
+          .then(function(r) {{
+            if (bootCancelled) return;
+            if (r && r.ok) {{
+              window.location.replace(bootTarget.url);
+            }} else {{
+              hideSplash();
+              if (offlineBanner) offlineBanner.classList.add('show');
+            }}
+          }})
+          .catch(function() {{
+            hideSplash();
+            if (offlineBanner) offlineBanner.classList.add('show');
+          }});
+      }} else if (offlineBanner) {{
+        offlineBanner.classList.add('show');
+      }}
+    }}
+  }}
+
+  refreshBookshelf();
+  window.addEventListener('pageshow', function(e) {{
+    if (e.persisted) refreshBookshelf();
+  }});
+  window.addEventListener('online', function() {{ refreshBookshelf(); }});
+}})();
+</script>
 {PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
@@ -1395,6 +3180,7 @@ try {{
   }}));
 }} catch (e) {{}}
 </script>
+{OFFLINE_IDB_SCRIPT}
 {PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
@@ -1462,25 +3248,37 @@ def build_cache_payload(row: dict, prev_cached_url: str = "", next_cached_url: s
     }
 
 
-def render_cached_chapter_html(row: dict, prev_cached_url: str = "", next_cached_url: str = "") -> str:
+def render_cached_chapter_html(
+    row: dict, prev_cached_url: str = "", next_cached_url: str = "", is_shell: bool = False
+) -> str:
     esc = html.escape
-    payload = build_cache_payload(row, prev_cached_url, next_cached_url)
-    paragraphs_html = "".join(f"<p>{esc(p)}</p>" for p in payload["paragraphs"])
-    toc_href = payload["toc_href"]
-    prev_href = "/cache?" + urllib.parse.urlencode({"url": prev_cached_url}) if prev_cached_url else ""
-    next_href = "/cache?" + urllib.parse.urlencode({"url": next_cached_url}) if next_cached_url else ""
-    progress_text = f"离线 {payload['chapter_index']}/{payload['total_cached']} 章"
-    initial_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    if is_shell:
+        payload = {"is_shell": True, "ok": True}
+        paragraphs_html = ""
+        toc_href = "/?home=1"
+        prev_href = ""
+        next_href = ""
+        progress_text = ""
+        title_txt = "离线阅读 - 小说书架"
+    else:
+        payload = build_cache_payload(row, prev_cached_url, next_cached_url)
+        paragraphs_html = "".join(f"<p>{esc(p)}</p>" for p in payload["paragraphs"])
+        toc_href = payload["toc_href"]
+        prev_href = "/cache?" + urllib.parse.urlencode({"url": prev_cached_url}) if prev_cached_url else ""
+        next_href = "/cache?" + urllib.parse.urlencode({"url": next_cached_url}) if next_cached_url else ""
+        progress_text = f"离线 {payload['chapter_index']}/{payload['total_cached']} 章"
+        title_txt = f"{row['chapter_title']} - 离线阅读"
 
-    prev_btn = (
-        f'<a id="r-foot-prev" class="nav-btn" data-nav="prev" href="{esc(prev_href)}">上一章</a>'
-        if prev_href
-        else '<a id="r-foot-prev" class="nav-btn disabled" data-nav="prev" href="#" aria-disabled="true">上一章</a>'
-    )
-    next_btn = (
-        f'<a id="r-foot-next" class="nav-btn primary" data-nav="next" href="{esc(next_href)}">下一章</a>'
-        if next_href
-        else '<a id="r-foot-next" class="nav-btn disabled" data-nav="next" href="#" aria-disabled="true">已到缓存末章</a>'
+    initial_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    reader_markup = render_reader_body_markup(
+        book_title=row.get("book_title", "") if not is_shell else "离线阅读",
+        chapter_title=row.get("chapter_title", "") if not is_shell else "正在载入本地缓存...",
+        chapter_url=row.get("chapter_url", "") if not is_shell else "",
+        paragraphs_html=paragraphs_html,
+        prev_href=prev_href,
+        next_href=next_href,
+        toc_href=toc_href,
+        progress_text=progress_text,
     )
 
     return f"""<!DOCTYPE html>
@@ -1488,721 +3286,21 @@ def render_cached_chapter_html(row: dict, prev_cached_url: str = "", next_cached
 <head>
 {PWA_META_COMMON}
 <meta name="theme-color" id="ncr-theme-color" content="#f6f1e7">
-<title>{esc(row["chapter_title"])} - 离线阅读</title>
-<script>
-(function(){{
-  var THEMES = {{
-    paper: '#f6f1e7',
-    green: '#cce8cf',
-    light: '#ffffff',
-    oled: '#000000'
-  }};
-  try {{
-    var raw = localStorage.getItem('ncr_offline_settings_v1');
-    var s = raw ? JSON.parse(raw) : {{}};
-    var theme = s.theme;
-    if (!theme || !THEMES[theme]) {{
-      theme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
-    }}
-    document.documentElement.setAttribute('data-theme', theme);
-    var meta = document.getElementById('ncr-theme-color');
-    if (meta) meta.setAttribute('content', THEMES[theme]);
-  }} catch (e) {{}}
-}})();
-</script>
+{READER_THEME_BOOT_SCRIPT}
+<title>{esc(title_txt)}</title>
 <style>
-  :root, html[data-theme="paper"] {{
-    --bg: #f6f1e7; --text: #2b241d; --muted: #7c6f5e; --bar-bg: rgba(240, 232, 217, 0.94);
-    --card: #efe7d8; --border: rgba(90,72,48,0.14); --accent: #9a5b13; --btn: #e8decb;
-  }}
-  html[data-theme="green"] {{
-    --bg: #cce8cf; --text: #1e3322; --muted: #4d6b53; --bar-bg: rgba(193, 226, 197, 0.94);
-    --card: #bfe0c3; --border: rgba(30,51,34,0.14); --accent: #1b6b3a; --btn: #b5dbb9;
-  }}
-  html[data-theme="light"] {{
-    --bg: #ffffff; --text: #1c1c1e; --muted: #6e6e73; --bar-bg: rgba(247, 247, 249, 0.94);
-    --card: #f2f2f7; --border: rgba(0,0,0,0.10); --accent: #0066cc; --btn: #ebebf0;
-  }}
-  html[data-theme="oled"] {{
-    --bg: #000000; --text: #b8b8be; --muted: #73737a; --bar-bg: rgba(20, 20, 22, 0.94);
-    --card: #161618; --border: rgba(255,255,255,0.12); --accent: #5ea1ff; --btn: #222226;
-  }}
-  * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
-  html, body {{
-    margin: 0; padding: 0; background: var(--bg); color: var(--text);
-    touch-action: manipulation;
-    transition: background-color 0.16s ease, color 0.16s ease;
-  }}
-  body {{
-    font-family: var(--reader-font, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif);
-    min-height: 100vh;
-    padding: calc(env(safe-area-inset-top, 0px) + 12px) calc(env(safe-area-inset-right, 0px) + 20px) calc(env(safe-area-inset-bottom, 0px) + 40px) calc(env(safe-area-inset-left, 0px) + 20px);
-  }}
-  .wrap {{ max-width: 720px; margin: 0 auto; }}
-  .status-line {{
-    display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    font-size: 12px; color: var(--muted); opacity: 0.82; margin-bottom: 14px;
-    white-space: nowrap; overflow: hidden;
-  }}
-  .status-line .book-name {{ overflow: hidden; text-overflow: ellipsis; }}
-  h1 {{
-    font-size: calc(var(--reader-fs, 19px) + 5px); line-height: 1.38; margin: 0 0 20px;
-    padding-bottom: 12px; border-bottom: 1px solid var(--border); font-weight: 700;
-    word-break: break-word;
-  }}
-  article p {{
-    font-size: var(--reader-fs, 19px); line-height: 1.85; text-indent: 2em;
-    margin: 0 0 0.95em; text-align: justify; word-break: break-word;
-  }}
-  #r-tail-spacer {{ height: 0px; width: 100%; }}
-  .nav-row {{
-    display: flex; gap: 10px; margin-top: 28px; padding-top: 18px;
-    border-top: 1px solid var(--border);
-  }}
-  .nav-btn {{
-    flex: 1; min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
-    border-radius: 11px; border: 1px solid var(--border); background: var(--btn);
-    color: var(--text); text-decoration: none; font-size: 15px; font-weight: 600; cursor: pointer;
-  }}
-  .nav-btn.primary {{ background: var(--accent); color: #fff; border-color: transparent; }}
-  .nav-btn.disabled {{ opacity: 0.38; pointer-events: none; }}
-
-  /* 呼出式顶部 & 底部工具栏 */
-  .r-topbar, .r-bottombar {{
-    position: fixed; left: 0; right: 0; z-index: 50;
-    background: var(--bar-bg);
-    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-    transition: transform 0.22s ease, opacity 0.2s ease;
-    opacity: 0; pointer-events: none;
-  }}
-  .r-topbar {{
-    top: 0; border-bottom: 1px solid var(--border);
-    padding: calc(env(safe-area-inset-top, 0px) + 8px) calc(env(safe-area-inset-right, 0px) + 12px) 10px calc(env(safe-area-inset-left, 0px) + 12px);
-    transform: translateY(-100%);
-    display: flex; align-items: center; gap: 8px;
-  }}
-  .r-topbar.visible {{ transform: translateY(0); opacity: 1; pointer-events: auto; }}
-  .r-topbar-title {{
-    flex: 1; min-width: 0; text-align: center; font-size: 14px; font-weight: 600;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }}
-  .r-bottombar {{
-    bottom: 0; border-top: 1px solid var(--border);
-    padding: 10px calc(env(safe-area-inset-right, 0px) + 12px) calc(env(safe-area-inset-bottom, 0px) + 10px) calc(env(safe-area-inset-left, 0px) + 12px);
-    transform: translateY(100%);
-    display: flex; gap: 8px; align-items: center;
-  }}
-  .r-bottombar.visible {{ transform: translateY(0); opacity: 1; pointer-events: auto; }}
-  .tb-btn {{
-    display: inline-flex; align-items: center; justify-content: center; min-height: 36px;
-    padding: 0 11px; border-radius: 9px; border: 1px solid var(--border);
-    background: var(--btn); color: var(--text); text-decoration: none; font-size: 13px; font-weight: 600;
-    white-space: nowrap; cursor: pointer;
-  }}
-  .tb-btn.primary {{ background: var(--accent); color: #fff; border-color: transparent; }}
-  .tb-btn.disabled {{ opacity: 0.38; pointer-events: none; }}
-  .r-bottombar .tb-btn {{ flex: 1; min-height: 40px; font-size: 14px; }}
-
-  /* 设置抽屉 */
-  .r-sheet {{
-    position: fixed; left: 0; right: 0; bottom: 0; z-index: 60;
-    background: var(--card); border-top: 1px solid var(--border);
-    border-radius: 18px 18px 0 0;
-    padding: 16px calc(env(safe-area-inset-right, 0px) + 16px) calc(env(safe-area-inset-bottom, 0px) + 18px) calc(env(safe-area-inset-left, 0px) + 16px);
-    transform: translateY(110%); transition: transform 0.22s ease;
-    box-shadow: 0 -8px 28px rgba(0,0,0,0.16);
-    max-width: 720px; margin: 0 auto;
-  }}
-  .r-sheet.visible {{ transform: translateY(0); }}
-  .sheet-head {{
-    display: flex; justify-content: space-between; align-items: center;
-    margin-bottom: 14px; font-size: 15px; font-weight: 700;
-  }}
-  .sheet-row {{
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    margin-bottom: 12px; font-size: 14px;
-  }}
-  .sheet-row:last-child {{ margin-bottom: 0; }}
-  .sheet-label {{ color: var(--muted); flex-shrink: 0; }}
-  .seg-group {{ display: flex; gap: 6px; flex: 1; justify-content: flex-end; flex-wrap: wrap; }}
-  .seg-btn {{
-    min-height: 34px; padding: 0 11px; border-radius: 8px;
-    border: 1px solid var(--border); background: var(--btn); color: var(--text);
-    font-size: 13px; font-weight: 600; cursor: pointer;
-  }}
-  .seg-btn.active {{ background: var(--accent); color: #fff; border-color: transparent; }}
-  .fs-val {{ min-width: 44px; text-align: center; font-weight: 700; font-size: 14px; line-height: 34px; }}
-
-  /* Toast 提示 */
-  .r-toast {{
-    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom, 0px) + 74px);
-    transform: translateX(-50%) translateY(10px); opacity: 0; pointer-events: none;
-    background: rgba(28, 28, 30, 0.88); color: #fff; padding: 8px 15px; border-radius: 999px;
-    font-size: 13px; font-weight: 600; z-index: 80; transition: opacity 0.2s, transform 0.2s;
-    white-space: nowrap; max-width: 86vw; overflow: hidden; text-overflow: ellipsis;
-  }}
-  .r-toast.show {{ opacity: 1; transform: translateX(-50%) translateY(0); }}
+{BASE_THEME_CSS}
+{READER_STYLES}
 </style>
 </head>
-<body>
-  <header class="r-topbar" id="r-topbar">
-    <a class="tb-btn" href="/?home=1" data-go-home="1">← 书架</a>
-    <div class="r-topbar-title" id="r-topbar-title">{esc(row["chapter_title"])}</div>
-    <a class="tb-btn" id="r-origin-link" href="{esc(row["chapter_url"])}" target="_blank" rel="noopener noreferrer">原站</a>
-  </header>
-
-  <main class="wrap" id="r-main">
-    <div class="status-line">
-      <span class="book-name" id="r-book-name">{esc(row["book_title"])}</span>
-      <span id="r-progress-text">{esc(progress_text)}</span>
-    </div>
-    <h1 id="r-title">{esc(row["chapter_title"])}</h1>
-    <article id="r-content">{paragraphs_html}</article>
-    <div id="r-tail-spacer"></div>
-    <div class="nav-row">
-      {prev_btn}
-      <a id="r-foot-toc" class="nav-btn" href="{esc(toc_href)}">目录</a>
-      {next_btn}
-    </div>
-  </main>
-
-  <footer class="r-bottombar" id="r-bottombar">
-    <a id="r-bar-prev" class="tb-btn{' disabled' if not prev_href else ''}" data-nav="prev" href="{esc(prev_href or '#')}">上一章</a>
-    <a id="r-bar-toc" class="tb-btn" href="{esc(toc_href)}">目录</a>
-    <button id="r-bar-settings" type="button" class="tb-btn">设置</button>
-    <a id="r-bar-next" class="tb-btn primary{' disabled' if not next_href else ''}" data-nav="next" href="{esc(next_href or '#')}">下一章</a>
-  </footer>
-
-  <section class="r-sheet" id="r-sheet" aria-hidden="true">
-    <div class="sheet-head">
-      <span>阅读设置</span>
-      <button type="button" class="seg-btn" id="r-sheet-close">完成</button>
-    </div>
-    <div class="sheet-row">
-      <span class="sheet-label">主题配色</span>
-      <div class="seg-group" id="r-theme-group">
-        <button type="button" class="seg-btn" data-set-theme="paper">羊皮纸</button>
-        <button type="button" class="seg-btn" data-set-theme="green">豆沙绿</button>
-        <button type="button" class="seg-btn" data-set-theme="light">纯净白</button>
-        <button type="button" class="seg-btn" data-set-theme="oled">OLED 黑</button>
-      </div>
-    </div>
-    <div class="sheet-row">
-      <span class="sheet-label">字号大小</span>
-      <div class="seg-group">
-        <button type="button" class="seg-btn" id="r-fs-dec">A-</button>
-        <span class="fs-val" id="r-fs-val">19px</span>
-        <button type="button" class="seg-btn" id="r-fs-inc">A+</button>
-      </div>
-    </div>
-    <div class="sheet-row">
-      <span class="sheet-label">字体风格</span>
-      <div class="seg-group" id="r-font-group">
-        <button type="button" class="seg-btn" data-set-font="sans">黑体</button>
-        <button type="button" class="seg-btn" data-set-font="serif">宋体</button>
-        <button type="button" class="seg-btn" data-set-font="kai">楷体</button>
-      </div>
-    </div>
-    <div class="sheet-row">
-      <span class="sheet-label">点击翻屏</span>
-      <div class="seg-group">
-        <button type="button" class="seg-btn" id="r-tap-toggle">已开启</button>
-      </div>
-    </div>
-  </section>
-
-  <div class="r-toast" id="r-toast"></div>
-
+<body class="ncr-reader-active">
+{reader_markup}
 <script>
-(function(){{
-  var LAST_KEY = 'ncr_pwa_last_view_v1';
-  var SESS_KEY = 'ncr_pwa_session_v1';
-  var SETTINGS_KEY = 'ncr_offline_settings_v1';
-  var SCROLL_KEY = 'ncr_offline_scroll_v1';
-
-  var THEME_COLORS = {{ paper: '#f6f1e7', green: '#cce8cf', light: '#ffffff', oled: '#000000' }};
-  var FONTS = {{
-    sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
-    serif: '"Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", Georgia, serif',
-    kai: '"Kaiti SC", "STKaiti", "KaiTi", "BiauKai", serif'
-  }};
-
-  var state = {initial_json};
-  var prefetchCache = new Map();
-  var loadingChapter = false;
-  var barsVisible = false;
-  var sheetVisible = false;
-  var toastTimer = null;
-  var scrollSaveTimer = null;
-
-  var elTopbar = document.getElementById('r-topbar');
-  var elBottombar = document.getElementById('r-bottombar');
-  var elSheet = document.getElementById('r-sheet');
-  var elTopTitle = document.getElementById('r-topbar-title');
-  var elOriginLink = document.getElementById('r-origin-link');
-  var elBookName = document.getElementById('r-book-name');
-  var elProgressText = document.getElementById('r-progress-text');
-  var elTitle = document.getElementById('r-title');
-  var elContent = document.getElementById('r-content');
-  var elTailSpacer = document.getElementById('r-tail-spacer');
-  var elFootPrev = document.getElementById('r-foot-prev');
-  var elFootToc = document.getElementById('r-foot-toc');
-  var elFootNext = document.getElementById('r-foot-next');
-  var elBarPrev = document.getElementById('r-bar-prev');
-  var elBarToc = document.getElementById('r-bar-toc');
-  var elBarNext = document.getElementById('r-bar-next');
-  var elToast = document.getElementById('r-toast');
-
-  function loadSettings() {{
-    var defTheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'oled' : 'paper';
-    var base = {{ theme: defTheme, fontSize: 19, fontFamily: 'sans', tapToPage: true }};
-    try {{
-      var raw = localStorage.getItem(SETTINGS_KEY);
-      if (raw) {{
-        var parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {{
-          if (THEME_COLORS[parsed.theme]) base.theme = parsed.theme;
-          if (typeof parsed.fontSize === 'number') base.fontSize = Math.max(15, Math.min(28, Math.round(parsed.fontSize)));
-          if (FONTS[parsed.fontFamily]) base.fontFamily = parsed.fontFamily;
-          if (typeof parsed.tapToPage === 'boolean') base.tapToPage = parsed.tapToPage;
-        }}
-      }}
-    }} catch (e) {{}}
-    return base;
-  }}
-
-  var settings = loadSettings();
-
-  function saveSettings() {{
-    try {{ localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }} catch (e) {{}}
-  }}
-
-  function applySettings() {{
-    document.documentElement.setAttribute('data-theme', settings.theme);
-    document.documentElement.style.setProperty('--reader-fs', settings.fontSize + 'px');
-    document.documentElement.style.setProperty('--reader-font', FONTS[settings.fontFamily] || FONTS.sans);
-    var meta = document.getElementById('ncr-theme-color');
-    if (meta && THEME_COLORS[settings.theme]) meta.setAttribute('content', THEME_COLORS[settings.theme]);
-    var fsVal = document.getElementById('r-fs-val');
-    if (fsVal) fsVal.textContent = settings.fontSize + 'px';
-    var tapBtn = document.getElementById('r-tap-toggle');
-    if (tapBtn) {{
-      tapBtn.textContent = settings.tapToPage ? '已开启' : '已关闭';
-      tapBtn.classList.toggle('active', !!settings.tapToPage);
-    }}
-    document.querySelectorAll('[data-set-theme]').forEach(function(b) {{
-      b.classList.toggle('active', b.getAttribute('data-set-theme') === settings.theme);
-    }});
-    document.querySelectorAll('[data-set-font]').forEach(function(b) {{
-      b.classList.toggle('active', b.getAttribute('data-set-font') === settings.fontFamily);
-    }});
-  }}
-
-  function showToast(msg) {{
-    if (!elToast) return;
-    elToast.textContent = msg;
-    elToast.classList.add('show');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function() {{ elToast.classList.remove('show'); }}, 1600);
-  }}
-
-  function setBars(visible) {{
-    barsVisible = !!visible;
-    elTopbar.classList.toggle('visible', barsVisible);
-    elBottombar.classList.toggle('visible', barsVisible);
-    if (!barsVisible) setSheet(false);
-  }}
-
-  function setSheet(visible) {{
-    sheetVisible = !!visible;
-    elSheet.classList.toggle('visible', sheetVisible);
-    elSheet.setAttribute('aria-hidden', sheetVisible ? 'false' : 'true');
-  }}
-
-  function cachePageHref(chUrl) {{
-    return '/cache?url=' + encodeURIComponent(chUrl);
-  }}
-
-  function recordLastView() {{
-    try {{
-      sessionStorage.setItem(SESS_KEY, '1');
-      localStorage.setItem(LAST_KEY, JSON.stringify({{
-        type: 'cache',
-        url: cachePageHref(state.chapter_url),
-        bookKey: state.book_key,
-        ts: Date.now()
-      }}));
-    }} catch (e) {{}}
-  }}
-
-  function loadScrollMap() {{
-    try {{
-      var raw = localStorage.getItem(SCROLL_KEY);
-      var map = raw ? JSON.parse(raw) : {{}};
-      return (map && typeof map === 'object') ? map : {{}};
-    }} catch (e) {{ return {{}}; }}
-  }}
-
-  function saveScrollPos(immediate) {{
-    var doSave = function() {{
-      try {{
-        var map = loadScrollMap();
-        map[state.chapter_url] = {{ y: Math.max(0, Math.round(window.scrollY || 0)), ts: Date.now() }};
-        var keys = Object.keys(map);
-        if (keys.length > 30) {{
-          keys.sort(function(a, b) {{ return (map[a].ts || 0) - (map[b].ts || 0); }});
-          for (var i = 0; i < keys.length - 30; i++) delete map[keys[i]];
-        }}
-        localStorage.setItem(SCROLL_KEY, JSON.stringify(map));
-      }} catch (e) {{}}
-    }};
-    if (immediate) {{
-      if (scrollSaveTimer) {{ clearTimeout(scrollSaveTimer); scrollSaveTimer = null; }}
-      doSave();
-      return;
-    }}
-    if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
-    scrollSaveTimer = setTimeout(doSave, 240);
-  }}
-
-  function restoreInitialScroll() {{
-    var map = loadScrollMap();
-    var rec = map[state.chapter_url];
-    if (rec && rec.y > 40) {{
-      requestAnimationFrame(function() {{
-        window.scrollTo(0, rec.y);
-      }});
-    }}
-  }}
-
-  function reportProgress(data) {{
-    try {{
-      fetch('/api/progress', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        keepalive: true,
-        body: JSON.stringify({{
-          book_key: data.book_key,
-          chapter_title: data.chapter_title,
-          chapter_url: data.chapter_url
-        }})
-      }}).catch(function() {{}});
-    }} catch (e) {{}}
-  }}
-
-  function setNavBtn(el, targetUrl, disabledText, enabledText) {{
-    if (!el) return;
-    if (targetUrl) {{
-      el.setAttribute('href', cachePageHref(targetUrl));
-      el.classList.remove('disabled');
-      el.removeAttribute('aria-disabled');
-      if (enabledText) el.textContent = enabledText;
-    }} else {{
-      el.setAttribute('href', '#');
-      el.classList.add('disabled');
-      el.setAttribute('aria-disabled', 'true');
-      if (disabledText) el.textContent = disabledText;
-    }}
-  }}
-
-  function prefetchNext() {{
-    var nextUrl = state.next_cached_url;
-    if (!nextUrl || prefetchCache.has(nextUrl)) return;
-    fetch('/api/cache?url=' + encodeURIComponent(nextUrl) + '&sync=0')
-      .then(function(r) {{ return r.ok ? r.json() : null; }})
-      .then(function(data) {{
-        if (data && data.ok) {{
-          if (prefetchCache.size >= 5) {{
-            var firstKey = prefetchCache.keys().next().value;
-            prefetchCache.delete(firstKey);
-          }}
-          prefetchCache.set(nextUrl, data);
-        }}
-      }})
-      .catch(function() {{}});
-  }}
-
-  function renderChapter(data, fromPrefetch) {{
-    state = data;
-    document.title = data.chapter_title + ' - 离线阅读';
-    elTopTitle.textContent = data.chapter_title;
-    elBookName.textContent = data.book_title;
-    elProgressText.textContent = '离线 ' + data.chapter_index + '/' + data.total_cached + ' 章';
-    elTitle.textContent = data.chapter_title;
-    elOriginLink.setAttribute('href', data.chapter_url);
-    elFootToc.setAttribute('href', data.toc_href);
-    elBarToc.setAttribute('href', data.toc_href);
-
-    var frag = document.createDocumentFragment();
-    (data.paragraphs || []).forEach(function(line) {{
-      var p = document.createElement('p');
-      p.textContent = line;
-      frag.appendChild(p);
-    }});
-    elContent.innerHTML = '';
-    elContent.appendChild(frag);
-    elTailSpacer.style.height = '0px';
-
-    setNavBtn(elFootPrev, data.prev_cached_url, '上一章', '上一章');
-    setNavBtn(elBarPrev, data.prev_cached_url, '上一章', '上一章');
-    setNavBtn(elFootNext, data.next_cached_url, '已到缓存末章', '下一章');
-    setNavBtn(elBarNext, data.next_cached_url, '末章', '下一章');
-
-    setBars(false);
-    window.scrollTo(0, 0);
-    if (window.history && window.history.replaceState) {{
-      window.history.replaceState(null, '', cachePageHref(data.chapter_url));
-    }}
-    recordLastView();
-    saveScrollPos(true);
-    if (fromPrefetch) {{
-      reportProgress(data);
-    }}
-    prefetchNext();
-  }}
-
-  function switchChapter(dir) {{
-    if (loadingChapter) return;
-    var targetUrl = dir === 'prev' ? state.prev_cached_url : state.next_cached_url;
-    if (!targetUrl) {{
-      showToast(dir === 'prev' ? '已经是缓存首章' : '已到缓存末章');
-      return;
-    }}
-    if (prefetchCache.has(targetUrl)) {{
-      var cached = prefetchCache.get(targetUrl);
-      prefetchCache.delete(targetUrl);
-      renderChapter(cached, true);
-      return;
-    }}
-    loadingChapter = true;
-    fetch('/api/cache?url=' + encodeURIComponent(targetUrl))
-      .then(function(r) {{
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.json();
-      }})
-      .then(function(data) {{
-        loadingChapter = false;
-        if (data && data.ok) {{
-          renderChapter(data, false);
-        }} else {{
-          window.location.href = cachePageHref(targetUrl);
-        }}
-      }})
-      .catch(function() {{
-        loadingChapter = false;
-        window.location.href = cachePageHref(targetUrl);
-      }});
-  }}
-
-  function collectTextLineRects() {{
-    var rects = [];
-    if (!elContent || !document.createRange) return rects;
-    var walker = document.createTreeWalker(elContent, NodeFilter.SHOW_TEXT, null);
-    var node;
-    var range = document.createRange();
-    while ((node = walker.nextNode())) {{
-      if (!node.nodeValue || !node.nodeValue.trim()) continue;
-      range.selectNodeContents(node);
-      var list = range.getClientRects();
-      for (var i = 0; i < list.length; i++) {{
-        var r = list[i];
-        if (r.height > 4 && r.width > 1) {{
-          rects.push({{ top: r.top, bottom: r.bottom }});
-        }}
-      }}
-    }}
-    rects.sort(function(a, b) {{ return a.top - b.top; }});
-    // 合并同一行的多个片段
-    var merged = [];
-    for (var j = 0; j < rects.length; j++) {{
-      var cur = rects[j];
-      if (!merged.length || Math.abs(cur.top - merged[merged.length - 1].top) > 6) {{
-        merged.push({{ top: cur.top, bottom: cur.bottom }});
-      }} else {{
-        merged[merged.length - 1].bottom = Math.max(merged[merged.length - 1].bottom, cur.bottom);
-      }}
-    }}
-    return merged;
-  }}
-
-  function pageScroll(direction) {{
-    var h = window.innerHeight || document.documentElement.clientHeight || 640;
-    var visibleTop = 18;
-    var visibleBottom = h - 18;
-    var lines = collectTextLineRects();
-    var curScroll = window.scrollY || 0;
-    var maxScroll = Math.max(0, (document.documentElement.scrollHeight || 0) - h);
-    var nearBottom = curScroll >= maxScroll - 16;
-
-    if (direction > 0) {{
-      if (nearBottom) {{
-        switchChapter('next');
-        return;
-      }}
-      var targetLine = null;
-      for (var i = 0; i < lines.length; i++) {{
-        var r = lines[i];
-        if (r.top < visibleBottom && r.bottom > visibleBottom - 2) {{
-          targetLine = r;
-          break;
-        }}
-      }}
-      if (!targetLine) {{
-        for (var k = lines.length - 1; k >= 0; k--) {{
-          var r2 = lines[k];
-          if (r2.top >= visibleTop && r2.bottom <= visibleBottom + 2) {{
-            targetLine = r2;
-            break;
-          }}
-        }}
-      }}
-      var delta = targetLine
-        ? Math.round(targetLine.top - visibleTop)
-        : Math.round(visibleBottom - visibleTop - 24);
-      if (delta <= 12) {{
-        window.scrollBy({{ top: Math.max(60, Math.round(visibleBottom - visibleTop - 24)), behavior: 'smooth' }});
-        return;
-      }}
-      var neededScroll = curScroll + delta;
-      if (elTailSpacer && neededScroll > maxScroll) {{
-        var curH = parseFloat(elTailSpacer.style.height) || 0;
-        elTailSpacer.style.height = Math.ceil(curH + (neededScroll - maxScroll)) + 'px';
-      }}
-      window.scrollBy({{ top: delta, behavior: 'smooth' }});
-    }} else {{
-      if (curScroll <= 4) {{
-        switchChapter('prev');
-        return;
-      }}
-      var firstLine = null;
-      for (var m = 0; m < lines.length; m++) {{
-        var r3 = lines[m];
-        if (r3.top >= Math.max(0, visibleTop - 5) && r3.bottom <= visibleBottom + 2) {{
-          firstLine = r3;
-          break;
-        }}
-      }}
-      var deltaUp = firstLine
-        ? -Math.round(visibleBottom - firstLine.bottom)
-        : -Math.round(visibleBottom - visibleTop - 24);
-      window.scrollBy({{
-        top: deltaUp < -12 ? deltaUp : -Math.round(visibleBottom - visibleTop - 24),
-        behavior: 'smooth'
-      }});
-    }}
-  }}
-
-  // 绑定事件
-  document.addEventListener('click', function(e) {{
-    var target = e.target;
-    if (!target || !target.closest) return;
-
-    var navEl = target.closest('[data-nav]');
-    if (navEl) {{
-      e.preventDefault();
-      if (!navEl.classList.contains('disabled')) {{
-        switchChapter(navEl.getAttribute('data-nav'));
-      }}
-      return;
-    }}
-
-    if (target.closest('#r-bar-settings')) {{
-      setSheet(!sheetVisible);
-      return;
-    }}
-    if (target.closest('#r-sheet-close')) {{
-      setSheet(false);
-      return;
-    }}
-
-    var themeBtn = target.closest('[data-set-theme]');
-    if (themeBtn) {{
-      settings.theme = themeBtn.getAttribute('data-set-theme');
-      applySettings();
-      saveSettings();
-      return;
-    }}
-    var fontBtn = target.closest('[data-set-font]');
-    if (fontBtn) {{
-      settings.fontFamily = fontBtn.getAttribute('data-set-font');
-      applySettings();
-      saveSettings();
-      return;
-    }}
-    if (target.closest('#r-fs-dec')) {{
-      settings.fontSize = Math.max(15, settings.fontSize - 1);
-      applySettings();
-      saveSettings();
-      return;
-    }}
-    if (target.closest('#r-fs-inc')) {{
-      settings.fontSize = Math.min(28, settings.fontSize + 1);
-      applySettings();
-      saveSettings();
-      return;
-    }}
-    if (target.closest('#r-tap-toggle')) {{
-      settings.tapToPage = !settings.tapToPage;
-      applySettings();
-      saveSettings();
-      return;
-    }}
-
-    // 工具栏、设置抽屉、链接、按钮内的点击不触发热区
-    if (target.closest('#r-topbar, #r-bottombar, #r-sheet, a, button, input, select')) {{
-      return;
-    }}
-
-    var sel = window.getSelection ? window.getSelection().toString() : '';
-    if (sel && sel.trim().length > 0) return;
-
-    if (sheetVisible) {{
-      setSheet(false);
-      setBars(false);
-      return;
-    }}
-    if (barsVisible) {{
-      setBars(false);
-      return;
-    }}
-
-    var h = window.innerHeight || document.documentElement.clientHeight || 640;
-    var ratio = e.clientY / Math.max(1, h);
-    if (!settings.tapToPage) {{
-      setBars(true);
-      return;
-    }}
-    if (ratio < 0.30) {{
-      pageScroll(-1);
-    }} else if (ratio <= 0.50) {{
-      setBars(true);
-    }} else {{
-      pageScroll(1);
-    }}
-  }});
-
-  window.addEventListener('scroll', function() {{
-    saveScrollPos(false);
-  }}, {{ passive: true }});
-
-  window.addEventListener('pagehide', function() {{
-    saveScrollPos(true);
-    recordLastView();
-  }});
-
-  document.addEventListener('visibilitychange', function() {{
-    if (document.visibilityState === 'hidden') {{
-      saveScrollPos(true);
-      recordLastView();
-    }}
-  }});
-
-  applySettings();
-  recordLastView();
-  restoreInitialScroll();
-  prefetchNext();
-}})();
+window.__NCR_EMBEDDED_READER__ = false;
+window.__NCR_INITIAL_CHAPTER__ = {initial_json};
 </script>
+{OFFLINE_IDB_SCRIPT}
+{READER_CORE_SCRIPT}
 {PWA_STANDALONE_NAV_SCRIPT}
 </body>
 </html>"""
@@ -2237,7 +3335,13 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self.wfile.write(data)
 
         def _send_html(self, status: int, body: str, head_only=False):
-            self._send_bytes(status, body.encode("utf-8"), "text/html; charset=utf-8", head_only=head_only)
+            self._send_bytes(
+                status,
+                body.encode("utf-8"),
+                "text/html; charset=utf-8",
+                extra_headers={"Cache-Control": "no-cache"},
+                head_only=head_only,
+            )
 
         def _send_json(self, status: int, obj: dict, head_only=False, compact=False, content_type="application/json; charset=utf-8", extra_headers=None):
             text = (
@@ -2339,6 +3443,27 @@ def make_handler(store: BookshelfStore, script_path: str):
                 )
                 return
 
+            if parsed.path == "/sw.js":
+                self._send_bytes(
+                    200,
+                    SERVICE_WORKER_JS.encode("utf-8"),
+                    "application/javascript; charset=utf-8",
+                    extra_headers={
+                        "Cache-Control": "no-cache",
+                        "Service-Worker-Allowed": "/",
+                    },
+                    head_only=head_only,
+                )
+                return
+
+            if parsed.path == "/cache-shell":
+                self._send_html(
+                    200,
+                    render_cached_chapter_html({}, is_shell=True),
+                    head_only=head_only,
+                )
+                return
+
             if parsed.path in ("/apple-touch-icon.png", "/icon-192.png", "/icon-512.png"):
                 size_map = {
                     "/apple-touch-icon.png": 180,
@@ -2374,6 +3499,24 @@ def make_handler(store: BookshelfStore, script_path: str):
             if parsed.path == "/api/books":
                 q = qs.get("q", [""])[0]
                 self._send_json(200, {"ok": True, "books": store.list_books(q)}, head_only=head_only)
+                return
+
+            if parsed.path == "/api/read-target":
+                book_key = qs.get("key", [""])[0]
+                target = store.resolve_read_target(book_key)
+                if not target:
+                    self._send_json(404, {"ok": False, "error": "not found"}, head_only=head_only)
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "mode": target["mode"],
+                        "url": target.get("url") or "",
+                        "book_key": book_key,
+                    },
+                    head_only=head_only,
+                )
                 return
 
             if parsed.path == "/book":
@@ -2463,6 +3606,33 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self._send_json(
                     200,
                     build_cache_payload(row, prev_cached, next_cached),
+                    head_only=head_only,
+                    compact=True,
+                )
+                return
+
+            if parsed.path == "/api/cache/batch":
+                ch_url = qs.get("url", [""])[0]
+                include_start = qs.get("include_start", ["1"])[0].lower() not in ("0", "false", "no")
+                should_sync = qs.get("sync", ["0"])[0].lower() in ("1", "true", "yes")
+                try:
+                    count = int(qs.get("count", ["10"])[0])
+                except ValueError:
+                    count = 10
+                items = store.get_cached_chapters_batch(
+                    ch_url, count=count, include_start=include_start
+                )
+                if not items:
+                    self._send_json(404, {"ok": False, "error": "not found"}, head_only=head_only)
+                    return
+                if not head_only and should_sync:
+                    first = items[0]
+                    store.update_reading_progress(
+                        first["book_key"], first["chapter_title"], first["chapter_url"]
+                    )
+                self._send_json(
+                    200,
+                    {"ok": True, "count": len(items), "chapters": items},
                     head_only=head_only,
                     compact=True,
                 )

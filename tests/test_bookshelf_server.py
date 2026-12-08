@@ -746,6 +746,35 @@ class BookshelfServerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 404)
 
+    def test_frontend_speech_synthesis_tts_controls(self):
+        cat = "https://www.69shuba.com/book/555/"
+        u1 = "https://www.69shuba.com/txt/555/1"
+        self.store.upsert_progress(
+            book_title="听书测试",
+            chapter_title="第一章 初试朗读",
+            chapter_url=u1,
+            catalog_url=cat,
+            site_name="69书吧",
+            content_text="第一段正文内容。\n\n第二段正文内容。",
+            prev_url="",
+            next_url="",
+        )
+        for path in ("/cache?" + urllib.parse.urlencode({"url": u1}), "/cache-shell", "/"):
+            with urllib.request.urlopen(self._url(path)) as resp:
+                self.assertEqual(resp.status, 200)
+                page_html = resp.read().decode("utf-8")
+                self.assertIn('id="r-bar-tts"', page_html)
+                self.assertIn('id="r-tts-dock"', page_html)
+                self.assertIn('id="r-tts-toggle"', page_html)
+                self.assertIn('id="r-tts-prev"', page_html)
+                self.assertIn('id="r-tts-next"', page_html)
+                self.assertIn('id="r-tts-rate-quick"', page_html)
+                self.assertIn('id="r-tts-stop"', page_html)
+                self.assertIn('id="r-tts-voice"', page_html)
+                self.assertIn('data-set-sleep="chapter"', page_html)
+                self.assertIn("speechSynthesis", page_html)
+                self.assertIn("SpeechSynthesisUtterance", page_html)
+
 
 if __name__ == "__main__":
     unittest.main()

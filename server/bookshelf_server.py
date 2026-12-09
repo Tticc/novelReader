@@ -27,6 +27,23 @@ DEFAULT_DB = os.environ.get("NCR_DB", "/opt/novel-reader/bookshelf.db")
 DEFAULT_SCRIPT_PATH = os.environ.get(
     "NCR_SCRIPT_PATH", "/opt/novel-reader/novel-clean-reader.user.js"
 )
+DEFAULT_VAPID_PATH = os.environ.get("NCR_VAPID_PATH", "")
+DEFAULT_VAPID_SUBJECT = os.environ.get(
+    "NCR_VAPID_SUBJECT", "mailto:novelreader@example.com"
+)
+
+try:
+    from pywebpush import WebPushException, webpush as _pywebpush_send
+    from py_vapid import Vapid as _PyVapid
+    from cryptography.hazmat.primitives import serialization as _crypto_serialization
+
+    HAS_WEBPUSH = True
+except ImportError:
+    WebPushException = None
+    _pywebpush_send = None
+    _PyVapid = None
+    _crypto_serialization = None
+    HAS_WEBPUSH = False
 
 
 _CF_QUERY_PARAMS = {
@@ -163,6 +180,14 @@ class BookshelfStore:
                     prev_url TEXT NOT NULL DEFAULT '',
                     next_url TEXT NOT NULL DEFAULT '',
                     seq INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_books_updated
                     ON books(pinned DESC, updated_at DESC);
@@ -802,9 +827,261 @@ class BookshelfStore:
             )
             self._conn.commit()
 
+    def upsert_push_subscription(
+        self, endpoint: str, p256dh: str, auth: str, user_agent: str = ""
+    ) -> dict:
+        ep = (endpoint or "").strip()
+        k_p256dh = (p256dh or "").strip()
+        k_auth = (auth or "").strip()
+        if not is_safe_http_url(ep) or not k_p256dh or not k_auth:
+            raise ValueError("invalid push subscription")
+        now = int(time.time())
+        ua = (user_agent or "").strip()[:300]
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT created_at FROM push_subscriptions WHERE endpoint = ?",
+                (ep,),
+            ).fetchone()
+            created_at = int(existing["created_at"]) if existing else now
+            self._conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    user_agent = CASE
+                        WHEN excluded.user_agent != '' THEN excluded.user_agent
+                        ELSE push_subscriptions.user_agent
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (ep, k_p256dh, k_auth, ua, created_at, now),
+            )
+            self._conn.commit()
+            return {
+                "endpoint": ep,
+                "p256dh": k_p256dh,
+                "auth": k_auth,
+                "user_agent": ua,
+                "created_at": created_at,
+                "updated_at": now,
+            }
+
+    def delete_push_subscription(self, endpoint: str) -> bool:
+        ep = (endpoint or "").strip()
+        if not ep:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                (ep,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_push_subscriptions(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT endpoint, p256dh, auth, user_agent, created_at, updated_at
+                FROM push_subscriptions
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_push_subscriptions(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM push_subscriptions"
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
     def close(self):
         with self._lock:
             self._conn.close()
+
+
+class WebPushManager:
+    """管理 VAPID 密钥对并向已订阅的 PWA 客户端发送 Web Push 通知。"""
+
+    def __init__(
+        self,
+        vapid_path: str = "",
+        subject: str = DEFAULT_VAPID_SUBJECT,
+        sender=None,
+    ):
+        self.vapid_path = (vapid_path or "").strip()
+        self.subject = (subject or DEFAULT_VAPID_SUBJECT).strip()
+        self._sender = sender
+        self._lock = threading.Lock()
+        self._public_key: str = ""
+        self._private_key = None
+
+    @property
+    def is_supported(self) -> bool:
+        return self._sender is not None or HAS_WEBPUSH
+
+    def ensure_keys(self) -> tuple[str, object]:
+        with self._lock:
+            if self._public_key and self._private_key is not None:
+                return self._public_key, self._private_key
+
+            if self.vapid_path and os.path.isfile(self.vapid_path):
+                try:
+                    with open(self.vapid_path, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    pub = str(saved.get("public_key") or "").strip()
+                    priv_pem = str(saved.get("private_pem") or "").strip()
+                    if pub and priv_pem:
+                        if HAS_WEBPUSH:
+                            self._private_key = _PyVapid.from_pem(priv_pem.encode("utf-8"))
+                            self._public_key = pub
+                            return self._public_key, self._private_key
+                        if self._sender is not None:
+                            self._private_key = priv_pem
+                            self._public_key = pub
+                            return self._public_key, self._private_key
+                except Exception:
+                    pass
+
+            if not HAS_WEBPUSH:
+                if self._sender is not None:
+                    # 测试注入自定义 sender 且未安装 pywebpush 时的确定性测试密钥占位
+                    self._public_key = "BTestPublicKeyForUnitTestOnly000000000000000000000000000000000000000000000000000000000"
+                    self._private_key = "TEST_PRIVATE_KEY"
+                    return self._public_key, self._private_key
+                raise RuntimeError("pywebpush is not installed")
+
+            vapid = _PyVapid()
+            vapid.generate_keys()
+            raw_pub = vapid.public_key.public_bytes(
+                _crypto_serialization.Encoding.X962,
+                _crypto_serialization.PublicFormat.UncompressedPoint,
+            )
+            pub_b64 = base64.urlsafe_b64encode(raw_pub).rstrip(b"=").decode("ascii")
+            priv_pem = vapid.private_pem().decode("utf-8")
+
+            if self.vapid_path:
+                parent = os.path.dirname(self.vapid_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(self.vapid_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "public_key": pub_b64,
+                            "private_pem": priv_pem,
+                            "subject": self.subject,
+                        },
+                        f,
+                        indent=2,
+                    )
+                try:
+                    os.chmod(self.vapid_path, 0o600)
+                except OSError:
+                    pass
+
+            self._public_key = pub_b64
+            self._private_key = vapid
+            return self._public_key, self._private_key
+
+    def get_public_key(self) -> str:
+        if not self.is_supported:
+            return ""
+        pub, _ = self.ensure_keys()
+        return pub
+
+    def send_to_subscriptions(
+        self,
+        store: BookshelfStore,
+        title: str,
+        body: str,
+        url: str = "/",
+        tag: str = "ncr-test",
+        endpoint: str = "",
+    ) -> dict:
+        if not self.is_supported:
+            raise RuntimeError("pywebpush is not installed")
+
+        subs = store.list_push_subscriptions()
+        target_ep = (endpoint or "").strip()
+        if target_ep:
+            subs = [s for s in subs if s["endpoint"] == target_ep]
+
+        if not subs:
+            return {
+                "ok": False,
+                "error": "暂无已订阅设备，请先开启本机推送",
+                "sent": 0,
+                "failed": 0,
+                "removed": 0,
+                "total": 0,
+                "details": [],
+            }
+
+        _, priv_key = self.ensure_keys()
+        payload_str = json.dumps(
+            {
+                "title": (title or "小说净读器测试通知")[:120],
+                "body": (body or "Web Push 通道已打通，iPhone PWA 可正常接收通知！")[:300],
+                "url": (url or "/")[:500],
+                "tag": (tag or "ncr-test")[:64],
+                "ts": int(time.time()),
+            },
+            ensure_ascii=False,
+        )
+        sender = self._sender or _pywebpush_send
+
+        sent = 0
+        failed = 0
+        removed = 0
+        details = []
+        for sub in subs:
+            sub_info = {
+                "endpoint": sub["endpoint"],
+                "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]},
+            }
+            ep_host = urllib.parse.urlparse(sub["endpoint"]).netloc or "push-endpoint"
+            try:
+                resp = sender(
+                    subscription_info=sub_info,
+                    data=payload_str,
+                    vapid_private_key=priv_key,
+                    vapid_claims={"sub": self.subject},
+                    ttl=86400,
+                    timeout=12,
+                )
+                status_code = getattr(resp, "status_code", 201)
+                sent += 1
+                details.append({"host": ep_host, "status": status_code, "ok": True})
+            except Exception as exc:
+                resp = getattr(exc, "response", None)
+                status_code = getattr(resp, "status_code", 0)
+                expired = status_code in (404, 410)
+                if expired:
+                    if store.delete_push_subscription(sub["endpoint"]):
+                        removed += 1
+                failed += 1
+                err_msg = str(exc)[:180]
+                details.append(
+                    {
+                        "host": ep_host,
+                        "status": status_code,
+                        "ok": False,
+                        "expired_removed": expired,
+                        "error": err_msg,
+                    }
+                )
+
+        return {
+            "ok": sent > 0,
+            "sent": sent,
+            "failed": failed,
+            "removed": removed,
+            "total": len(subs),
+            "details": details,
+        }
 
 
 def format_relative_time(ts: int) -> str:
@@ -3223,6 +3500,7 @@ UI_BUILD_HASH = hashlib.sha1(
         + PWA_HOME_BOOT_SCRIPT
         + PWA_STANDALONE_NAV_SCRIPT
         + render_reader_body_markup()
+        + "push-mvp-v2"
     ).encode("utf-8")
 ).hexdigest()[:10]
 
@@ -3334,6 +3612,44 @@ self.addEventListener('fetch', (event) => {{
       }}).catch(() => caches.match(req))
     );
   }}
+}});
+
+self.addEventListener('push', (event) => {{
+  let payload = {{}};
+  try {{
+    payload = event.data ? event.data.json() : {{}};
+  }} catch (err) {{
+    payload = {{ body: event.data ? event.data.text() : '' }};
+  }}
+  const title = payload.title || '小说净读器';
+  const options = {{
+    body: payload.body || '收到一条测试推送通知',
+    icon: '/icon-192.png?v=2',
+    badge: '/icon-192.png?v=2',
+    tag: payload.tag || 'ncr-push',
+    renotify: true,
+    data: {{ url: payload.url || '/' }}
+  }};
+  event.waitUntil(self.registration.showNotification(title, options));
+}});
+
+self.addEventListener('notificationclick', (event) => {{
+  event.notification.close();
+  const targetPath = (event.notification && event.notification.data && event.notification.data.url) || '/';
+  const targetUrl = new URL(targetPath, self.location.origin).href;
+  event.waitUntil(
+    clients.matchAll({{ type: 'window', includeUncontrolled: true }}).then((winClients) => {{
+      for (const client of winClients) {{
+        if (client.url && client.url.startsWith(self.location.origin) && 'focus' in client) {{
+          if ('navigate' in client) {{
+            return client.navigate(targetUrl).then(() => client.focus()).catch(() => client.focus());
+          }}
+          return client.focus();
+        }}
+      }}
+      if (clients.openWindow) return clients.openWindow(targetUrl);
+    }})
+  );
 }});
 """
 
@@ -3474,7 +3790,29 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
 <style>
 {BASE_THEME_CSS}
   header {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }}
+  .header-actions {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
   h1 {{ font-size: 22px; margin: 0; }}
+  .push-panel {{
+    display: none; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 15px; margin-bottom: 14px;
+  }}
+  .push-panel.show {{ display: block; }}
+  .push-panel-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }}
+  .push-panel-title {{ font-size: 15px; font-weight: 700; }}
+  .push-status {{ font-size: 13px; color: var(--muted); line-height: 1.55; margin-bottom: 10px; }}
+  .push-hint {{
+    font-size: 12px; color: #b45309; background: rgba(217, 119, 6, 0.12);
+    border-radius: 9px; padding: 8px 10px; margin-bottom: 10px; line-height: 1.5; display: none;
+  }}
+  .push-hint.show {{ display: block; }}
+  .push-inputs {{ display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }}
+  .push-btns {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  .push-log {{
+    margin-top: 10px; font-size: 12px; color: var(--muted); line-height: 1.5;
+    word-break: break-all; white-space: pre-wrap; display: none;
+    background: var(--bg); border-radius: 9px; padding: 8px 10px; border: 1px solid var(--border);
+  }}
+  .push-log.show {{ display: block; }}
   .search-bar {{ display: flex; gap: 8px; margin-bottom: 14px; }}
   input[type="search"], input[type="text"], input[type="url"] {{
     flex: 1; min-width: 0; height: 42px; padding: 0 12px; border-radius: 11px;
@@ -3543,8 +3881,51 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
     <div class="wrap">
       <header>
         <h1>小说书架</h1>
-        <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
+        <div class="header-actions">
+          <button type="button" class="btn" id="ncr-push-toggle">推送测试</button>
+          <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
+        </div>
       </header>
+      <section class="push-panel" id="ncr-push-panel" aria-label="Web Push 推送测试">
+        <div class="push-panel-head">
+          <div class="push-panel-title">PWA 推送通知验证（最小原型）</div>
+          <button type="button" class="icon-btn" id="ncr-push-close">收起</button>
+        </div>
+        <div class="push-status" id="ncr-push-status">正在检测设备与推送服务状态...</div>
+        <div class="push-hint" id="ncr-push-hint"></div>
+        <div class="push-inputs">
+          <input type="text" id="ncr-push-title" value="小说净读器 · 测试通知" placeholder="通知标题">
+          <input type="text" id="ncr-push-body" value="恭喜，你的 iPhone PWA Web Push 弹窗通路已打通！" placeholder="通知正文">
+        </div>
+        <div class="push-btns">
+          <button type="button" class="btn primary" id="ncr-push-sub-btn">开启本机推送</button>
+          <button type="button" class="btn" id="ncr-push-test-btn">发送测试通知</button>
+          <button type="button" class="btn ghost danger" id="ncr-push-unsub-btn">取消订阅</button>
+        </div>
+        <div class="push-log" id="ncr-push-log"></div>
+      </section>
+      <script>
+      (function(){{
+        var btn = document.getElementById('ncr-push-toggle');
+        var panel = document.getElementById('ncr-push-panel');
+        var closeBtn = document.getElementById('ncr-push-close');
+        if (btn && panel) {{
+          btn.addEventListener('click', function(e) {{
+            e.preventDefault();
+            panel.classList.toggle('show');
+            if (panel.classList.contains('show') && typeof window.__NCR_REFRESH_PUSH__ === 'function') {{
+              window.__NCR_REFRESH_PUSH__();
+            }}
+          }});
+        }}
+        if (closeBtn && panel) {{
+          closeBtn.addEventListener('click', function(e) {{
+            e.preventDefault();
+            panel.classList.remove('show');
+          }});
+        }}
+      }})();
+      </script>
       <div class="offline-banner" id="ncr-offline-banner">
         <span>当前处于离线/弱网模式，可点击「继续阅读」直接读取本地缓存章节。</span>
       </div>
@@ -3762,6 +4143,238 @@ window.__NCR_INITIAL_BOOKS__ = {snap_json};
     if (e.persisted) refreshBookshelf();
   }});
   window.addEventListener('online', function() {{ refreshBookshelf(); }});
+
+  // Web Push 最小原型控制器（独立绑定，避免前置逻辑异常影响；SW 获取带超时防卡死）
+  (function initPushTester() {{
+    var toggleBtn = document.getElementById('ncr-push-toggle');
+    var panel = document.getElementById('ncr-push-panel');
+    var statusEl = document.getElementById('ncr-push-status');
+    var hintEl = document.getElementById('ncr-push-hint');
+    var subBtn = document.getElementById('ncr-push-sub-btn');
+    var testBtn = document.getElementById('ncr-push-test-btn');
+    var unsubBtn = document.getElementById('ncr-push-unsub-btn');
+    var titleInput = document.getElementById('ncr-push-title');
+    var bodyInput = document.getElementById('ncr-push-body');
+    var logEl = document.getElementById('ncr-push-log');
+    if (!toggleBtn || !panel) return;
+
+    var pushState = {{ supported: false, publicKey: '', subCount: 0, currentEndpoint: '' }};
+
+    function showLog(msg) {{
+      if (!logEl) return;
+      if (!msg) {{
+        logEl.classList.remove('show');
+        logEl.textContent = '';
+        return;
+      }}
+      logEl.textContent = msg;
+      logEl.classList.add('show');
+    }}
+
+    function urlBase64ToUint8Array(base64String) {{
+      var padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+      var base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      var rawData = window.atob(base64);
+      var outputArray = new Uint8Array(rawData.length);
+      for (var i = 0; i < rawData.length; ++i) {{
+        outputArray[i] = rawData.charCodeAt(i);
+      }}
+      return outputArray;
+    }}
+
+    function isStandaloneMode() {{
+      return window.navigator.standalone === true ||
+        (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+    }}
+
+    function getSwRegWithTimeout(ms) {{
+      if (!('serviceWorker' in navigator) || !window.isSecureContext) {{
+        return Promise.resolve(null);
+      }}
+      return navigator.serviceWorker.getRegistration('/').then(function(reg) {{
+        if (!reg) {{
+          return navigator.serviceWorker.register('/sw.js', {{ scope: '/' }});
+        }}
+        return reg;
+      }}).then(function(reg) {{
+        if (!reg) return null;
+        if (reg.active) return reg;
+        return Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise(function(resolve) {{ setTimeout(function() {{ resolve(reg); }}, ms || 3000); }})
+        ]);
+      }}).catch(function() {{ return null; }});
+    }}
+
+    async function refreshPushStatus() {{
+      try {{
+        var r = await fetch('/api/push/status', {{ cache: 'no-store' }});
+        var data = await r.json();
+        if (data && data.ok) {{
+          pushState.supported = !!data.supported;
+          pushState.publicKey = data.public_key || '';
+          pushState.subCount = Number(data.subscription_count || 0);
+        }}
+      }} catch (e) {{}}
+
+      var hasPush = 'PushManager' in window && 'Notification' in window;
+      var perm = ('Notification' in window) ? Notification.permission : 'unsupported';
+      var standalone = isStandaloneMode();
+      var localSub = null;
+      if (hasPush && window.isSecureContext) {{
+        try {{
+          var reg = await getSwRegWithTimeout(2500);
+          if (reg && reg.pushManager) {{
+            localSub = await reg.pushManager.getSubscription();
+            pushState.currentEndpoint = localSub ? localSub.endpoint : '';
+          }}
+        }} catch (e) {{}}
+      }}
+
+      if (hintEl) {{
+        if (!window.isSecureContext) {{
+          hintEl.textContent = '当前不是 HTTPS 安全上下文，无法启用 Service Worker 与推送，请通过 tailscale serve HTTPS 域名访问。';
+          hintEl.classList.add('show');
+        }} else if (!hasPush && /iPhone|iPad|iPod/i.test(navigator.userAgent || '') && !standalone) {{
+          hintEl.textContent = '检测到 iOS 浏览器标签页模式：请先点 Safari 底部「分享 → 添加到主屏幕」，再从桌面图标打开即可开启 Web Push。';
+          hintEl.classList.add('show');
+        }} else if (perm === 'denied') {{
+          hintEl.textContent = '通知权限已被系统拒绝，请前往 iPhone「设置 → 通知」中重新允许本应用发送通知。';
+          hintEl.classList.add('show');
+        }} else {{
+          hintEl.classList.remove('show');
+        }}
+      }}
+
+      if (statusEl) {{
+        var lines = [
+          '服务端 Web Push：' + (pushState.supported ? '已就绪' : '未安装 pywebpush') + ' · 已订阅设备：' + pushState.subCount,
+          '本机状态：' + (localSub ? '已订阅' : '未订阅') + ' · 权限：' + perm + (standalone ? ' · PWA 独立模式' : '')
+        ];
+        statusEl.textContent = lines.join(' ｜ ');
+      }}
+      toggleBtn.textContent = localSub ? '推送测试 ✓' : '推送测试';
+    }}
+
+    window.__NCR_REFRESH_PUSH__ = refreshPushStatus;
+
+    if (subBtn) {{
+      subBtn.addEventListener('click', async function() {{
+        showLog('正在请求通知权限并注册推送...');
+        if (!('Notification' in window) || !('PushManager' in window) || !('serviceWorker' in navigator)) {{
+          showLog('当前环境不支持 Web Push（iPhone 需 iOS 16.4+ 且从主屏幕 PWA 图标打开）。');
+          return;
+        }}
+        if (!pushState.publicKey) {{
+          try {{
+            var sr = await fetch('/api/push/status', {{ cache: 'no-store' }});
+            var sd = await sr.json();
+            if (sd && sd.public_key) pushState.publicKey = sd.public_key;
+          }} catch (e) {{}}
+          if (!pushState.publicKey) {{
+            showLog('未获取到服务端 VAPID 公钥，请检查网络与服务端状态。');
+            refreshPushStatus();
+            return;
+          }}
+        }}
+        try {{
+          var perm = Notification.permission;
+          if (perm === 'default') {{
+            perm = await Notification.requestPermission();
+          }}
+          if (perm !== 'granted') {{
+            showLog('未获得通知权限：' + perm);
+            refreshPushStatus();
+            return;
+          }}
+          var reg = await getSwRegWithTimeout(4000);
+          if (!reg || !reg.pushManager) {{
+            showLog('Service Worker 尚未就绪，请下拉刷新页面后再试。');
+            return;
+          }}
+          if (reg.update) {{
+            try {{ await reg.update(); }} catch (e) {{}}
+          }}
+          var sub = await reg.pushManager.getSubscription();
+          if (!sub) {{
+            sub = await reg.pushManager.subscribe({{
+              userVisibleOnly: true,
+              applicationServerKey: urlBase64ToUint8Array(pushState.publicKey)
+            }});
+          }}
+          var subJson = sub.toJSON ? sub.toJSON() : JSON.parse(JSON.stringify(sub));
+          var resp = await fetch('/api/push/subscribe', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ subscription: subJson }})
+          }});
+          var res = await resp.json();
+          if (res && res.ok) {{
+            showLog('订阅成功！当前服务端共有 ' + res.subscription_count + ' 个已订阅设备。现在可以点「发送测试通知」或锁屏后测试。');
+          }} else {{
+            showLog('保存订阅失败：' + JSON.stringify(res));
+          }}
+        }} catch (err) {{
+          showLog('订阅异常：' + (err && err.message ? err.message : String(err)));
+        }}
+        refreshPushStatus();
+      }});
+    }}
+
+    if (testBtn) {{
+      testBtn.addEventListener('click', async function() {{
+        showLog('正在通过 APNs / Push 网关发送测试通知...');
+        try {{
+          var resp = await fetch('/api/push/test', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{
+              title: (titleInput && titleInput.value) ? titleInput.value : '小说净读器测试通知',
+              body: (bodyInput && bodyInput.value) ? bodyInput.value : 'Web Push 通道正常！',
+              url: '/'
+            }})
+          }});
+          var res = await resp.json();
+          if (res && res.ok) {{
+            showLog('发送成功：送达 ' + res.sent + ' / ' + res.total + ' 台设备。详情：' + JSON.stringify(res.details || []));
+          }} else {{
+            showLog('发送未成功：' + JSON.stringify(res));
+          }}
+        }} catch (err) {{
+          showLog('请求失败：' + (err && err.message ? err.message : String(err)));
+        }}
+        refreshPushStatus();
+      }});
+    }}
+
+    if (unsubBtn) {{
+      unsubBtn.addEventListener('click', async function() {{
+        showLog('正在取消订阅...');
+        try {{
+          var ep = pushState.currentEndpoint;
+          var reg = await getSwRegWithTimeout(2500);
+          var sub = reg && reg.pushManager ? await reg.pushManager.getSubscription() : null;
+          if (sub) {{
+            ep = sub.endpoint || ep;
+            await sub.unsubscribe();
+          }}
+          if (ep) {{
+            await fetch('/api/push/unsubscribe', {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/json' }},
+              body: JSON.stringify({{ endpoint: ep }})
+            }});
+          }}
+          showLog('已取消本机订阅。');
+        }} catch (err) {{
+          showLog('取消订阅失败：' + (err && err.message ? err.message : String(err)));
+        }}
+        refreshPushStatus();
+      }});
+    }}
+
+    refreshPushStatus();
+  }})();
 }})();
 </script>
 {PWA_STANDALONE_NAV_SCRIPT}
@@ -4066,7 +4679,17 @@ window.__NCR_INITIAL_CHAPTER__ = {initial_json};
 </html>"""
 
 
-def make_handler(store: BookshelfStore, script_path: str):
+def make_handler(
+    store: BookshelfStore, script_path: str, push_manager: WebPushManager | None = None
+):
+    if push_manager is None:
+        default_vapid = DEFAULT_VAPID_PATH
+        if not default_vapid and getattr(store, "db_path", "") not in ("", ":memory:"):
+            default_vapid = os.path.join(
+                os.path.dirname(os.path.abspath(store.db_path)), "vapid.json"
+            )
+        push_manager = WebPushManager(default_vapid)
+
     class BookshelfHandler(BaseHTTPRequestHandler):
         timeout = 15
 
@@ -4334,6 +4957,25 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self._send_json(200, {"ok": True}, head_only=head_only)
                 return
 
+            if parsed.path == "/api/push/status":
+                pub_key = ""
+                if push_manager.is_supported:
+                    try:
+                        pub_key = push_manager.get_public_key()
+                    except Exception:
+                        pub_key = ""
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "supported": push_manager.is_supported,
+                        "public_key": pub_key,
+                        "subscription_count": store.count_push_subscriptions(),
+                    },
+                    head_only=head_only,
+                )
+                return
+
             if parsed.path == "/cache":
                 ch_url = qs.get("url", [""])[0]
                 should_sync = qs.get("sync", ["1"])[0].lower() not in ("0", "false", "no")
@@ -4447,6 +5089,68 @@ def make_handler(store: BookshelfStore, script_path: str):
                 self._send_json(200, {"ok": True, "book_key": book_key, "chapter_url": chapter_url})
                 return
 
+            if parsed.path == "/api/push/subscribe":
+                sub = params.get("subscription")
+                if not isinstance(sub, dict):
+                    sub = params
+                keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
+                endpoint = str(sub.get("endpoint") or "")
+                p256dh = str(keys.get("p256dh") or sub.get("p256dh") or "")
+                auth = str(keys.get("auth") or sub.get("auth") or "")
+                ua = str(self.headers.get("User-Agent") or "")
+                try:
+                    store.upsert_push_subscription(endpoint, p256dh, auth, user_agent=ua)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid push subscription"})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "subscription_count": store.count_push_subscriptions(),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/push/unsubscribe":
+                endpoint = str(params.get("endpoint") or "")
+                if not endpoint:
+                    self._send_json(400, {"ok": False, "error": "missing endpoint"})
+                    return
+                removed = store.delete_push_subscription(endpoint)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "removed": removed,
+                        "subscription_count": store.count_push_subscriptions(),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/push/test":
+                if not push_manager.is_supported:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "pywebpush is not installed on server"},
+                    )
+                    return
+                title = str(params.get("title") or "小说净读器 · 测试通知")
+                body = str(params.get("body") or "Web Push 通道已打通，iPhone PWA 可正常接收通知！")
+                target_url = str(params.get("url") or "/")
+                endpoint = str(params.get("endpoint") or "")
+                res = push_manager.send_to_subscriptions(
+                    store,
+                    title=title,
+                    body=body,
+                    url=target_url,
+                    tag="ncr-test",
+                    endpoint=endpoint,
+                )
+                status = 200 if res.get("total", 0) > 0 else 400
+                self._send_json(status, res)
+                return
+
             if parsed.path == "/pin":
                 book_key = str(params.get("book_key") or "")
                 if book_key:
@@ -4536,9 +5240,15 @@ def make_handler(store: BookshelfStore, script_path: str):
     return BookshelfHandler
 
 
-def create_server(host: str, port: int, db_path: str, script_path: str):
+def create_server(
+    host: str,
+    port: int,
+    db_path: str,
+    script_path: str,
+    push_manager: WebPushManager | None = None,
+):
     store = BookshelfStore(db_path)
-    handler_cls = make_handler(store, script_path)
+    handler_cls = make_handler(store, script_path, push_manager=push_manager)
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.daemon_threads = True
     return server, store

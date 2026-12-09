@@ -775,6 +775,153 @@ class BookshelfServerTest(unittest.TestCase):
                 self.assertIn("speechSynthesis", page_html)
                 self.assertIn("SpeechSynthesisUtterance", page_html)
 
+    def test_web_push_mvp_endpoints_sw_and_expired_cleanup(self):
+        # 1. Service Worker 与首页 UI 检查
+        with urllib.request.urlopen(self._url("/sw.js")) as resp:
+            sw_js = resp.read().decode("utf-8")
+            self.assertIn("addEventListener('push'", sw_js)
+            self.assertIn("addEventListener('notificationclick'", sw_js)
+            self.assertIn("showNotification", sw_js)
+
+        with urllib.request.urlopen(self._url("/")) as resp:
+            home_html = resp.read().decode("utf-8")
+            self.assertIn('id="ncr-push-toggle"', home_html)
+            self.assertIn('id="ncr-push-panel"', home_html)
+            self.assertIn('id="ncr-push-sub-btn"', home_html)
+            self.assertIn('id="ncr-push-test-btn"', home_html)
+
+        # 2. 使用带 mock sender 的独立服务测试订阅、测试推送及 410 自动清理
+        sent_calls = []
+
+        class FakeResp:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        class FakePushError(Exception):
+            def __init__(self, status_code):
+                super().__init__(f"HTTP {status_code}")
+                self.response = FakeResp(status_code)
+
+        def fake_sender(**kwargs):
+            sent_calls.append(kwargs)
+            ep = kwargs["subscription_info"]["endpoint"]
+            if "expired" in ep:
+                raise FakePushError(410)
+            return FakeResp(201)
+
+        with tempfile.TemporaryDirectory() as push_dir:
+            db2 = os.path.join(push_dir, "push.db")
+            vapid2 = os.path.join(push_dir, "vapid.json")
+            mgr = bs.WebPushManager(vapid_path=vapid2, sender=fake_sender)
+            srv2, store2 = bs.create_server(
+                "127.0.0.1", 0, db2, self.script_path, push_manager=mgr
+            )
+            port2 = srv2.server_address[1]
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                def u2(p):
+                    return f"http://127.0.0.1:{port2}{p}"
+
+                # 初始状态
+                with urllib.request.urlopen(u2("/api/push/status")) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(st["ok"])
+                    self.assertTrue(st["supported"])
+                    self.assertTrue(len(st["public_key"]) > 20)
+                    self.assertEqual(st["subscription_count"], 0)
+
+                # 无订阅时测试推送返回 400
+                req_empty = urllib.request.Request(
+                    u2("/api/push/test"),
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_empty)
+                self.assertEqual(ctx.exception.code, 400)
+
+                # 非法订阅校验
+                req_bad = urllib.request.Request(
+                    u2("/api/push/subscribe"),
+                    data=json.dumps({"endpoint": "javascript:alert(1)"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx2.exception.code, 400)
+
+                # 订阅 1 个正常端点 + 1 个 410 失效端点
+                for ep in (
+                    "https://web.push.apple.com/Qvalid-token?x=1",
+                    "https://web.push.apple.com/Qexpired-token",
+                ):
+                    req_sub = urllib.request.Request(
+                        u2("/api/push/subscribe"),
+                        data=json.dumps(
+                            {
+                                "subscription": {
+                                    "endpoint": ep,
+                                    "keys": {"p256dh": "BTestP256dh", "auth": "TestAuth"},
+                                }
+                            }
+                        ).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "User-Agent": "iPhone Safari PWA",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_sub) as resp:
+                        self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                self.assertEqual(store2.count_push_subscriptions(), 2)
+
+                # 发送测试通知：1 成功 + 1 因 410 被自动清理
+                req_test = urllib.request.Request(
+                    u2("/api/push/test"),
+                    data=json.dumps(
+                        {"title": "测试标题", "body": "测试正文", "url": "/book?key=abc"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_test) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["sent"], 1)
+                    self.assertEqual(res["failed"], 1)
+                    self.assertEqual(res["removed"], 1)
+
+                self.assertEqual(store2.count_push_subscriptions(), 1)
+                self.assertEqual(len(sent_calls), 2)
+                self.assertEqual(sent_calls[0]["ttl"], 86400)
+                payload = json.loads(sent_calls[0]["data"])
+                self.assertEqual(payload["title"], "测试标题")
+                self.assertEqual(payload["body"], "测试正文")
+                self.assertEqual(payload["url"], "/book?key=abc")
+
+                # 取消剩余订阅
+                req_unsub = urllib.request.Request(
+                    u2("/api/push/unsubscribe"),
+                    data=json.dumps(
+                        {"endpoint": "https://web.push.apple.com/Qvalid-token?x=1"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_unsub) as resp:
+                    u_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(u_res["ok"])
+                    self.assertTrue(u_res["removed"])
+                    self.assertEqual(u_res["subscription_count"], 0)
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                store2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

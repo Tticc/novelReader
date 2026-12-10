@@ -31,6 +31,8 @@ class BookshelfServerTest(unittest.TestCase):
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        if getattr(self.server, "vocab_store", None):
+            self.server.vocab_store.close()
         self.store.close()
         self.tmpdir.cleanup()
 
@@ -920,7 +922,214 @@ class BookshelfServerTest(unittest.TestCase):
             finally:
                 srv2.shutdown()
                 srv2.server_close()
+                if getattr(srv2, "vocab_store", None):
+                    srv2.vocab_store.close()
                 store2.close()
+
+    def test_vocab_seed_sequence_review_scheduler_and_pages(self):
+        import datetime as dt
+        import vocab_module as vm
+
+        # 1. 验证真实打包的四六级合并词库（5000+ 词）可正常导入且含 ECDICT 完整多义项
+        stats = self.server.vocab_store.get_stats()
+        self.assertGreater(stats["total_words"], 5000)
+        self.assertEqual(stats["learned_count"], 0)
+        manual_w = self.server.vocab_store.get_word(word="manual")
+        self.assertIsNotNone(manual_w)
+        self.assertIn("手册", manual_w["summary"])
+        self.assertIn("指南", manual_w["summary"])
+        self.assertIn("手动的", manual_w["summary"])
+
+        # 2. 验证书架首页包含独立 /vocab 入口，/vocab 独立页面正常渲染
+        with urllib.request.urlopen(self._url("/")) as resp:
+            home_html = resp.read().decode("utf-8")
+            self.assertIn('href="/vocab"', home_html)
+            self.assertIn("每日单词", home_html)
+
+        with urllib.request.urlopen(self._url("/vocab")) as resp:
+            self.assertEqual(resp.status, 200)
+            v_html = resp.read().decode("utf-8")
+            self.assertIn("四六级单词", v_html)
+            self.assertIn("学习顺序列表（1~10 分页）", v_html)
+            self.assertIn("word-detail", v_html)
+            self.assertIn("data-list-speak", v_html)
+            self.assertIn("data-list-master", v_html)
+            self.assertIn("speechSynthesis", v_html)
+
+        # 3. 验证通过 API 连续抽 12 个词并记录严格递增 learn_seq = 1..12，以及 1~10 分页
+        drawn_seqs = []
+        for idx in range(1, 13):
+            req_draw = urllib.request.Request(
+                self._url("/api/vocab/draw"),
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_draw) as resp:
+                d_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(d_res["ok"])
+                self.assertEqual(d_res["word"]["learn_seq"], idx)
+                drawn_seqs.append(d_res["word"])
+
+        # 默认 page=1, size=10 返回学习顺序 1~10
+        with urllib.request.urlopen(self._url("/api/vocab/list?page=1&size=10&desc=0")) as resp:
+            l1 = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(l1["ok"])
+            self.assertEqual(l1["list_data"]["total"], 12)
+            self.assertEqual(l1["list_data"]["total_pages"], 2)
+            self.assertEqual(
+                [x["learn_seq"] for x in l1["list_data"]["items"]],
+                list(range(1, 11)),
+            )
+        with urllib.request.urlopen(self._url("/api/vocab/list?page=2&size=10&desc=0")) as resp:
+            l2 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual([x["learn_seq"] for x in l2["list_data"]["items"]], [11, 12])
+
+        # 标记第 1 个词为已掌握
+        w1 = drawn_seqs[0]
+        req_m = urllib.request.Request(
+            self._url("/api/vocab/master"),
+            data=json.dumps({"id": w1["id"], "mastered": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_m) as resp:
+            m_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(m_res["ok"])
+            self.assertEqual(m_res["word"]["mastered"], 1)
+            self.assertEqual(m_res["stats"]["mastered_count"], 1)
+
+        # 4. 使用可控词库 + mock push sender 测试早 08:00 / 晚 18:00 调度与双条通知内容
+        pushed_payloads = []
+
+        class FakeResp:
+            status_code = 201
+
+        def fake_sender(**kwargs):
+            pushed_payloads.append(json.loads(kwargs["data"]))
+            return FakeResp()
+
+        with tempfile.TemporaryDirectory() as vdir:
+            b_db = os.path.join(vdir, "b.db")
+            v_db = os.path.join(vdir, "v.db")
+            vapid_p = os.path.join(vdir, "vapid.json")
+            b_store = bs.BookshelfStore(b_db)
+            b_store.upsert_push_subscription(
+                "https://web.push.apple.com/Qvocab-device",
+                "BTestP256dh",
+                "TestAuth",
+            )
+            v_store = vm.VocabStore(v_db, seed_path="")
+            v_store.seed_items(
+                [
+                    {
+                        "word": "abandon",
+                        "level": "CET4/6",
+                        "phonetic": "/ə'bændən/",
+                        "summary": "vt. 放弃；遗弃",
+                        "example_en": "Never abandon hope.",
+                        "example_zh": "永不放弃希望。",
+                    },
+                    {
+                        "word": "vivid",
+                        "level": "CET6",
+                        "phonetic": "/'vɪvɪd/",
+                        "summary": "adj. 生动的；鲜艳的",
+                        "example_en": "She has a vivid imagination.",
+                        "example_zh": "她有丰富的想象力。",
+                    },
+                    {
+                        "word": "zeal",
+                        "level": "CET6",
+                        "phonetic": "/ziːl/",
+                        "summary": "n. 热情，热忱",
+                        "example_en": "Work with zeal.",
+                        "example_zh": "充满热情地工作。",
+                    },
+                ]
+            )
+            mgr = bs.WebPushManager(vapid_path=vapid_p, sender=fake_sender)
+            sched = vm.VocabScheduler(v_store, b_store, mgr)
+            try:
+                # 07:59 不触发
+                t_before = dt.datetime(2026, 12, 10, 7, 59, tzinfo=vm.SHANGHAI_TZ)
+                self.assertIsNone(sched.check_and_run_once(t_before))
+                self.assertEqual(len(pushed_payloads), 0)
+
+                # 08:05 首次推送（只有 1 个新词，无历史词可复习 -> 发 1 条新词通知）
+                t_morn = dt.datetime(2026, 12, 10, 8, 5, tzinfo=vm.SHANGHAI_TZ)
+                r1 = sched.check_and_run_once(t_morn)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(len(pushed_payloads), 1)
+                self.assertIn("例：", pushed_payloads[0]["body"])
+                self.assertTrue(pushed_payloads[0]["tag"].startswith("vocab-new-"))
+
+                # 08:15 同日同槽位幂等不重复发
+                t_morn2 = dt.datetime(2026, 12, 10, 8, 15, tzinfo=vm.SHANGHAI_TZ)
+                self.assertIsNone(sched.check_and_run_once(t_morn2))
+                self.assertEqual(len(pushed_payloads), 1)
+
+                # 18:02 晚间推送（抽 1 个新词 + 1 个历史复习词 -> 发 2 条独立通知）
+                pushed_payloads.clear()
+                t_eve = dt.datetime(2026, 12, 10, 18, 2, tzinfo=vm.SHANGHAI_TZ)
+                r2 = sched.check_and_run_once(t_eve)
+                self.assertTrue(r2["ok"])
+                self.assertEqual(len(pushed_payloads), 2)
+                new_p, rev_p = pushed_payloads[0], pushed_payloads[1]
+                self.assertTrue(new_p["tag"].startswith("vocab-new-"))
+                self.assertTrue(rev_p["tag"].startswith("vocab-rev-"))
+                self.assertNotEqual(new_p["url"], rev_p["url"])
+                # 复习词通知严格只含单词本身与音标，不剧透中文含义
+                first_word = r1["new_word"]
+                self.assertEqual(rev_p["title"], first_word["word"])
+                self.assertEqual(rev_p["body"], first_word["phonetic"])
+                self.assertIn("mode=review", rev_p["url"])
+
+                # 5. 验证新词标题只含单词+主音标，以及超长词 (>24 字符) 自动将音标下移至正文第一行
+                short_n = vm.format_new_word_notification(
+                    {
+                        "word": "compassion",
+                        "level": "CET4",
+                        "learn_seq": 2,
+                        "phonetic": "/kəm'pæʃn/",
+                        "summary": "n. 同情，怜悯",
+                        "example_en": "Show compassion.",
+                        "example_zh": "展现同情心。",
+                    }
+                )
+                self.assertEqual(short_n["title"], "compassion /kəm'pæʃn/")
+                self.assertTrue(short_n["body"].startswith("n. 同情，怜悯"))
+                self.assertNotIn("#2", short_n["body"])
+                self.assertNotIn("CET4", short_n["body"])
+
+                long_n = vm.format_new_word_notification(
+                    {
+                        "word": "extraordinary",
+                        "level": "CET4/6",
+                        "learn_seq": 15,
+                        "phonetic": "/ɛkˈstrɔrdənˌɛri; ɪkˈstrɔrdəˌnɛri/",
+                        "summary": "adj. 非凡的",
+                        "example_en": "An extraordinary day.",
+                        "example_zh": "非凡的一天。",
+                    }
+                )
+                self.assertEqual(long_n["title"], "extraordinary")
+                self.assertTrue(long_n["body"].startswith("/ɛkˈstrɔrdənˌɛri/\nadj. 非凡的"))
+                self.assertNotIn("#15", long_n["body"])
+                self.assertNotIn("CET4", long_n["body"])
+
+                multi_rev = vm.format_review_word_notification(
+                    {
+                        "word": "adverse",
+                        "learn_seq": 7,
+                        "phonetic": "/ædˈvɚs, ˈædˌvɚs/",
+                    }
+                )
+                self.assertEqual(multi_rev["title"], "adverse")
+                self.assertEqual(multi_rev["body"], "/ædˈvɚs/")
+            finally:
+                v_store.close()
+                b_store.close()
 
 
 if __name__ == "__main__":

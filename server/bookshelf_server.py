@@ -15,11 +15,17 @@ import os
 import re
 import sqlite3
 import struct
+import sys
 import threading
 import time
 import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+import vocab_module  # noqa: E402
 
 DEFAULT_HOST = os.environ.get("NCR_HOST", "100.73.31.5")
 DEFAULT_PORT = int(os.environ.get("NCR_PORT", "8090"))
@@ -1605,6 +1611,42 @@ OFFLINE_IDB_SCRIPT = """<script>
     } catch (e) {}
   }
 
+  function forceRefreshPage(fallbackUrl) {
+    var done = false;
+    function go() {
+      if (done) return;
+      done = true;
+      if (fallbackUrl) {
+        window.location.replace(fallbackUrl);
+        return;
+      }
+      var sep = window.location.search ? '&' : '?';
+      var base = window.location.pathname || '/';
+      if (base === '/' || base === '/index.html') {
+        window.location.replace('/?home=1&_r=' + Date.now());
+      } else {
+        var cleanQs = (window.location.search || '').replace(/([?&])_r=\\d+&?/g, '$1').replace(/[?&]$/, '');
+        var s = cleanQs ? (cleanQs + '&') : '?';
+        window.location.replace(base + s + '_r=' + Date.now());
+      }
+    }
+    try {
+      if ('serviceWorker' in navigator && window.isSecureContext) {
+        navigator.serviceWorker.getRegistration('/').then(function(reg) {
+          if (reg && reg.update) {
+            return Promise.race([
+              reg.update().catch(function() {}),
+              new Promise(function(resolve) { setTimeout(resolve, 1200); })
+            ]);
+          }
+        }).finally(go);
+        setTimeout(go, 1500);
+        return;
+      }
+    } catch (e) {}
+    go();
+  }
+
   window.NCR_OFFLINE = {
     saveChapters: saveChapters,
     getChapter: getChapter,
@@ -1618,7 +1660,8 @@ OFFLINE_IDB_SCRIPT = """<script>
     flushProgressQueue: flushProgressQueue,
     fetchWithTimeout: fetchWithTimeout,
     saveBooksSnapshot: saveBooksSnapshot,
-    getBooksSnapshot: getBooksSnapshot
+    getBooksSnapshot: getBooksSnapshot,
+    forceRefreshPage: forceRefreshPage
   };
 
   registerSW();
@@ -3500,7 +3543,7 @@ UI_BUILD_HASH = hashlib.sha1(
         + PWA_HOME_BOOT_SCRIPT
         + PWA_STANDALONE_NAV_SCRIPT
         + render_reader_body_markup()
-        + "push-mvp-v2"
+        + "vocab-v2"
     ).encode("utf-8")
 ).hexdigest()[:10]
 
@@ -3566,14 +3609,17 @@ self.addEventListener('fetch', (event) => {{
     return;
   }}
 
-  // 页面导航：2.2 秒网络优先，超时或断网立即回退本地 Shell（零白屏）
+  // 页面导航：4.5 秒网络优先（兼容跨洋 Tailscale 延迟），超时或断网立即回退本地 Shell（零白屏）
   if (req.mode === 'navigate') {{
     event.respondWith(
-      fetchWithTimeout(req, 2200).then((resp) => {{
+      fetchWithTimeout(req, 4500).then((resp) => {{
         if (resp && resp.ok) {{
           if (url.pathname === '/' || url.pathname === '/index.html') {{
             const copy = resp.clone();
             caches.open(SW_CACHE_SHELL).then((c) => c.put('/', copy));
+          }} else if (url.pathname === '/vocab') {{
+            const copy = resp.clone();
+            caches.open(SW_CACHE_DATA).then((c) => c.put('/vocab', copy));
           }} else if (url.pathname === '/book') {{
             const copy = resp.clone();
             caches.open(SW_CACHE_DATA).then((c) => c.put(req, copy));
@@ -3584,6 +3630,10 @@ self.addEventListener('fetch', (event) => {{
         if (url.pathname === '/cache' || url.pathname === '/cache-shell' || url.pathname === '/read') {{
           const shell = await caches.match('/cache-shell');
           if (shell) return shell;
+        }}
+        if (url.pathname === '/vocab') {{
+          const cachedVocab = await caches.match('/vocab');
+          if (cachedVocab) return cachedVocab;
         }}
         if (url.pathname === '/book') {{
           const cachedToc = await caches.match(req);
@@ -3869,6 +3919,13 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
     padding: 24px; text-align: center;
   }}
   #ncr-boot-splash.show {{ display: flex; }}
+  .ncr-ptr {{
+    height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center;
+    font-size: 13px; color: var(--muted); font-weight: 600;
+    transition: height 0.16s ease, opacity 0.16s ease; opacity: 0;
+  }}
+  .ncr-ptr.dragging {{ transition: none; }}
+  .ncr-ptr.ready {{ color: var(--accent); }}
 {READER_STYLES}
 </style>
 </head>
@@ -3879,10 +3936,13 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
   </div>
   <div id="bookshelf-root">
     <div class="wrap">
+      <div class="ncr-ptr" id="ncr-ptr">↓ 下拉刷新</div>
       <header>
         <h1>小说书架</h1>
         <div class="header-actions">
+          <a class="btn" href="/vocab">每日单词</a>
           <button type="button" class="btn" id="ncr-push-toggle">推送测试</button>
+          <button type="button" class="btn" id="ncr-refresh-btn" title="刷新书架">↻</button>
           <a class="btn" href="/script" download="novel-clean-reader.user.js" data-pwa-external="1" data-no-pwa-intercept="1">下载/更新脚本</a>
         </div>
       </header>
@@ -3923,6 +3983,75 @@ def render_bookshelf_html(books: list[dict], query: str = "", notice: str = "") 
             e.preventDefault();
             panel.classList.remove('show');
           }});
+        }}
+        var refreshBtn = document.getElementById('ncr-refresh-btn');
+        if (refreshBtn) {{
+          refreshBtn.addEventListener('click', function(e) {{
+            e.preventDefault();
+            refreshBtn.disabled = true;
+            refreshBtn.textContent = '...';
+            if (window.NCR_OFFLINE && window.NCR_OFFLINE.forceRefreshPage) {{
+              window.NCR_OFFLINE.forceRefreshPage();
+            }} else {{
+              window.location.replace('/?home=1&_r=' + Date.now());
+            }}
+          }});
+        }}
+        var ptrEl = document.getElementById('ncr-ptr');
+        if (ptrEl) {{
+          var ptrArmed = false, ptrReady = false, ptrStartY = 0, ptrStartX = 0;
+          document.addEventListener('touchstart', function(e) {{
+            if (document.body.classList.contains('ncr-reader-active')) return;
+            if (!e.touches || e.touches.length !== 1) return;
+            if ((window.scrollY || document.documentElement.scrollTop || 0) <= 2) {{
+              ptrArmed = true;
+              ptrReady = false;
+              ptrStartY = e.touches[0].clientY;
+              ptrStartX = e.touches[0].clientX;
+            }} else {{
+              ptrArmed = false;
+            }}
+          }}, {{ passive: true }});
+          document.addEventListener('touchmove', function(e) {{
+            if (!ptrArmed || !e.touches || e.touches.length !== 1) return;
+            var dy = e.touches[0].clientY - ptrStartY;
+            var dx = Math.abs(e.touches[0].clientX - ptrStartX);
+            if (dy <= 6 || dx > dy) {{
+              if (dy < 0) ptrArmed = false;
+              return;
+            }}
+            var h = Math.min(60, Math.round(dy * 0.45));
+            ptrEl.classList.add('dragging');
+            ptrEl.style.height = h + 'px';
+            ptrEl.style.opacity = String(Math.min(1, h / 36));
+            ptrReady = h >= 44;
+            ptrEl.classList.toggle('ready', ptrReady);
+            ptrEl.textContent = ptrReady ? '↑ 松手刷新书架' : '↓ 下拉刷新';
+          }}, {{ passive: true }});
+          document.addEventListener('touchend', function() {{
+            if (!ptrArmed) return;
+            ptrArmed = false;
+            ptrEl.classList.remove('dragging');
+            if (ptrReady) {{
+              ptrReady = false;
+              ptrEl.style.height = '44px';
+              ptrEl.style.opacity = '1';
+              ptrEl.textContent = '正在刷新...';
+              if (navigator.onLine === false) {{
+                ptrEl.textContent = '当前离线，已显示本地缓存';
+                setTimeout(function() {{ ptrEl.style.height = '0'; ptrEl.style.opacity = '0'; }}, 1200);
+                return;
+              }}
+              if (window.NCR_OFFLINE && window.NCR_OFFLINE.forceRefreshPage) {{
+                window.NCR_OFFLINE.forceRefreshPage();
+              }} else {{
+                window.location.replace('/?home=1&_r=' + Date.now());
+              }}
+            }} else {{
+              ptrEl.style.height = '0';
+              ptrEl.style.opacity = '0';
+            }}
+          }}, {{ passive: true }});
         }}
       }})();
       </script>
@@ -4680,7 +4809,10 @@ window.__NCR_INITIAL_CHAPTER__ = {initial_json};
 
 
 def make_handler(
-    store: BookshelfStore, script_path: str, push_manager: WebPushManager | None = None
+    store: BookshelfStore,
+    script_path: str,
+    push_manager: WebPushManager | None = None,
+    vocab_store: vocab_module.VocabStore | None = None,
 ):
     if push_manager is None:
         default_vapid = DEFAULT_VAPID_PATH
@@ -4689,6 +4821,14 @@ def make_handler(
                 os.path.dirname(os.path.abspath(store.db_path)), "vapid.json"
             )
         push_manager = WebPushManager(default_vapid)
+    if vocab_store is None:
+        if getattr(store, "db_path", "") not in ("", ":memory:"):
+            vdb = os.path.join(
+                os.path.dirname(os.path.abspath(store.db_path)), "vocab.db"
+            )
+        else:
+            vdb = ":memory:"
+        vocab_store = vocab_module.VocabStore(vdb)
 
     class BookshelfHandler(BaseHTTPRequestHandler):
         timeout = 15
@@ -4976,6 +5116,72 @@ def make_handler(
                 )
                 return
 
+            if parsed.path == "/vocab":
+                seq_raw = qs.get("seq", [""])[0]
+                mode_raw = qs.get("mode", [""])[0]
+                try:
+                    seq_val = int(seq_raw) if seq_raw else None
+                except ValueError:
+                    seq_val = None
+                html_body = vocab_module.render_vocab_html(
+                    vocab_store=vocab_store,
+                    base_theme_css=BASE_THEME_CSS,
+                    pwa_meta_common=PWA_META_COMMON,
+                    pwa_theme_color_auto=PWA_THEME_COLOR_AUTO,
+                    offline_idb_script=OFFLINE_IDB_SCRIPT,
+                    pwa_standalone_nav_script=PWA_STANDALONE_NAV_SCRIPT,
+                    initial_seq=seq_val,
+                    initial_mode=mode_raw,
+                )
+                self._send_html(200, html_body, head_only=head_only)
+                return
+
+            if parsed.path == "/api/vocab/list":
+                try:
+                    page = int(qs.get("page", ["1"])[0])
+                except ValueError:
+                    page = 1
+                try:
+                    size = int(qs.get("size", ["10"])[0])
+                except ValueError:
+                    size = 10
+                desc = qs.get("desc", ["0"])[0] == "1"
+                q = qs.get("q", [""])[0]
+                mf = qs.get("filter", ["all"])[0]
+                list_data = vocab_store.list_learned_words(
+                    page=page, page_size=size, desc=desc, query=q, mastered_filter=mf
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "list_data": list_data,
+                        "stats": vocab_store.get_stats(),
+                        "latest_word": vocab_store.get_word(),
+                    },
+                    head_only=head_only,
+                )
+                return
+
+            if parsed.path == "/api/vocab/word":
+                seq_raw = qs.get("seq", [""])[0]
+                id_raw = qs.get("id", [""])[0]
+                w_raw = qs.get("word", [""])[0]
+                try:
+                    seq_val = int(seq_raw) if seq_raw else None
+                except ValueError:
+                    seq_val = None
+                try:
+                    id_val = int(id_raw) if id_raw else None
+                except ValueError:
+                    id_val = None
+                word_obj = vocab_store.get_word(seq=seq_val, word_id=id_val, word=w_raw)
+                if not word_obj:
+                    self._send_json(404, {"ok": False, "error": "word not found"}, head_only=head_only)
+                    return
+                self._send_json(200, {"ok": True, "word": word_obj}, head_only=head_only)
+                return
+
             if parsed.path == "/cache":
                 ch_url = qs.get("url", [""])[0]
                 should_sync = qs.get("sync", ["1"])[0].lower() not in ("0", "false", "no")
@@ -5151,6 +5357,63 @@ def make_handler(
                 self._send_json(status, res)
                 return
 
+            if parsed.path == "/api/vocab/draw":
+                word_obj = vocab_store.draw_new_word_only()
+                if not word_obj:
+                    self._send_json(404, {"ok": False, "error": "no unlearned words left"})
+                    return
+                self._send_json(
+                    200,
+                    {"ok": True, "word": word_obj, "stats": vocab_store.get_stats()},
+                )
+                return
+
+            if parsed.path == "/api/vocab/master":
+                try:
+                    word_id = int(params.get("id") or 0)
+                except (TypeError, ValueError):
+                    word_id = 0
+                mastered = params.get("mastered") in (True, 1, "1", "true", "True")
+                if word_id <= 0:
+                    self._send_json(400, {"ok": False, "error": "invalid word id"})
+                    return
+                word_obj = vocab_store.set_mastered(word_id, mastered)
+                if not word_obj:
+                    self._send_json(404, {"ok": False, "error": "word not found"})
+                    return
+                self._send_json(
+                    200,
+                    {"ok": True, "word": word_obj, "stats": vocab_store.get_stats()},
+                )
+                return
+
+            if parsed.path == "/api/vocab/schedule":
+                enabled = params.get("enabled") in (True, 1, "1", "true", "True")
+                vocab_store.set_schedule_enabled(enabled)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "schedule_enabled": vocab_store.is_schedule_enabled(),
+                    },
+                )
+                return
+
+            if parsed.path == "/api/vocab/push-now":
+                if not push_manager.is_supported:
+                    self._send_json(503, {"ok": False, "error": "pywebpush is not installed"})
+                    return
+                if store.count_push_subscriptions() <= 0:
+                    self._send_json(400, {"ok": False, "error": "暂无已订阅设备，请先在书架页开启推送"})
+                    return
+                pair = vocab_store.draw_daily_pair(force=True)
+                res = vocab_module.dispatch_vocab_pair_push(
+                    vocab_store, store, push_manager, pair
+                )
+                res["stats"] = vocab_store.get_stats()
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
             if parsed.path == "/pin":
                 book_key = str(params.get("book_key") or "")
                 if book_key:
@@ -5246,11 +5509,38 @@ def create_server(
     db_path: str,
     script_path: str,
     push_manager: WebPushManager | None = None,
+    vocab_db_path: str = "",
+    vocab_seed_path: str = vocab_module.DEFAULT_VOCAB_SEED_PATH,
+    start_scheduler: bool = False,
 ):
     store = BookshelfStore(db_path)
-    handler_cls = make_handler(store, script_path, push_manager=push_manager)
+    if push_manager is None:
+        default_vapid = DEFAULT_VAPID_PATH
+        if not default_vapid and db_path not in ("", ":memory:"):
+            default_vapid = os.path.join(
+                os.path.dirname(os.path.abspath(db_path)), "vapid.json"
+            )
+        push_manager = WebPushManager(default_vapid)
+
+    vdb = (vocab_db_path or "").strip()
+    if not vdb:
+        if db_path not in ("", ":memory:"):
+            vdb = os.path.join(os.path.dirname(os.path.abspath(db_path)), "vocab.db")
+        else:
+            vdb = ":memory:"
+    vocab_store = vocab_module.VocabStore(vdb, seed_path=vocab_seed_path)
+
+    handler_cls = make_handler(
+        store, script_path, push_manager=push_manager, vocab_store=vocab_store
+    )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.daemon_threads = True
+    server.vocab_store = vocab_store
+    server.push_manager = push_manager
+    scheduler = vocab_module.VocabScheduler(vocab_store, store, push_manager)
+    server.vocab_scheduler = scheduler
+    if start_scheduler:
+        scheduler.start()
     return server, store
 
 
@@ -5260,16 +5550,28 @@ def main():
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--db", default=DEFAULT_DB)
     parser.add_argument("--script", default=DEFAULT_SCRIPT_PATH)
+    parser.add_argument("--vocab-db", default=os.environ.get("NCR_VOCAB_DB", ""))
     args = parser.parse_args()
 
-    server, store = create_server(args.host, args.port, args.db, args.script)
+    server, store = create_server(
+        args.host,
+        args.port,
+        args.db,
+        args.script,
+        vocab_db_path=args.vocab_db,
+        start_scheduler=True,
+    )
     print(f"Novel Bookshelf listening on http://{args.host}:{args.port} (db={args.db})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if getattr(server, "vocab_scheduler", None):
+            server.vocab_scheduler.stop()
         server.server_close()
+        if getattr(server, "vocab_store", None):
+            server.vocab_store.close()
         store.close()
 
 

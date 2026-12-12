@@ -668,8 +668,8 @@ class BookshelfStore:
     def get_cached_chapters_batch(
         self, start_url: str, count: int = 10, include_start: bool = True
     ) -> list[dict]:
-        """按阅读链顺序批量获取最多 count 章离线正文（默认 10 章），用于客户端一次预缓存。"""
-        limit = max(1, min(30, int(count or 10)))
+        """按阅读链顺序批量获取最多 count 章离线正文（默认 10 章，上限 200 章），用于客户端预缓存与全本下载。"""
+        limit = max(1, min(200, int(count or 10)))
         if not start_url:
             return []
         with self._lock:

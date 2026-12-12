@@ -748,6 +748,29 @@ class BookshelfServerTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, 404)
 
+        # 验证单批上限支持到 200 章（写入 45 章，请求 count=200 返回全部 45 章）
+        cat200 = "https://www.69shuba.com/book/200test/"
+        for i in range(1, 46):
+            self.store.upsert_progress(
+                book_title="大批量200测试",
+                chapter_title=f"第{i}章",
+                chapter_url=f"https://www.69shuba.com/txt/200test/{i}",
+                catalog_url=cat200,
+                site_name="69书吧",
+                content_text=f"第{i}章正文",
+                prev_url=f"https://www.69shuba.com/txt/200test/{i-1}" if i > 1 else "",
+                next_url=f"https://www.69shuba.com/txt/200test/{i+1}" if i < 45 else "",
+                cache_only=(i > 1),
+            )
+        batch200_url = self._url(
+            "/api/cache/batch?"
+            + urllib.parse.urlencode({"url": "https://www.69shuba.com/txt/200test/1", "count": "200"})
+        )
+        with urllib.request.urlopen(batch200_url) as resp:
+            d200 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(d200["count"], 45)
+            self.assertEqual(d200["chapters"][-1]["chapter_title"], "第45章")
+
     def test_frontend_speech_synthesis_tts_controls(self):
         cat = "https://www.69shuba.com/book/555/"
         u1 = "https://www.69shuba.com/txt/555/1"

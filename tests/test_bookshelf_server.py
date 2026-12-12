@@ -839,7 +839,7 @@ class BookshelfServerTest(unittest.TestCase):
             vapid2 = os.path.join(push_dir, "vapid.json")
             mgr = bs.WebPushManager(vapid_path=vapid2, sender=fake_sender)
             srv2, store2 = bs.create_server(
-                "127.0.0.1", 0, db2, self.script_path, push_manager=mgr
+                "127.0.0.1", 0, db2, self.script_path, push_manager=mgr, enable_pwa_push=True
             )
             port2 = srv2.server_address[1]
             t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
@@ -1072,7 +1072,7 @@ class BookshelfServerTest(unittest.TestCase):
                 ]
             )
             mgr = bs.WebPushManager(vapid_path=vapid_p, sender=fake_sender)
-            sched = vm.VocabScheduler(v_store, b_store, mgr)
+            sched = vm.VocabScheduler(v_store, b_store, mgr, enable_web_push=True)
             try:
                 # 07:59 不触发
                 t_before = dt.datetime(2026, 12, 10, 7, 59, tzinfo=vm.SHANGHAI_TZ)
@@ -1160,27 +1160,33 @@ class BookshelfServerTest(unittest.TestCase):
         import vocab_module as vm
 
         bark_calls = []
+        pwa_calls = []
 
         def fake_bark_sender(endpoint, payload, timeout):
             bark_calls.append((endpoint, payload))
             return {"code": 200, "message": "success"}
 
+        def fake_pwa_sender(**kwargs):
+            pwa_calls.append(kwargs)
+            return {"status_code": 201}
+
         with tempfile.TemporaryDirectory() as bdir:
             db_p = os.path.join(bdir, "b.db")
             v_db = os.path.join(bdir, "v.db")
             bark = bn.BarkNotifier(sender=fake_bark_sender)
-            # 模拟未安装 Web Push 且无浏览器订阅的环境
-            no_webpush_mgr = bs.WebPushManager(vapid_path="", sender=None)
+            # 即使存在已订阅的 PWA Web Push 设备，默认也不再向 PWA 推送
+            pwa_mgr = bs.WebPushManager(vapid_path=os.path.join(bdir, "v.json"), sender=fake_pwa_sender)
             srv, st = bs.create_server(
                 "127.0.0.1",
                 0,
                 db_p,
                 self.script_path,
-                push_manager=no_webpush_mgr,
+                push_manager=pwa_mgr,
                 vocab_db_path=v_db,
                 vocab_seed_path="",
                 bark=bark,
             )
+            st.upsert_push_subscription("https://web.push.apple.com/Qlegacy-pwa", "BTest", "Auth")
             srv.vocab_store.seed_items(
                 [
                     {
@@ -1273,6 +1279,7 @@ class BookshelfServerTest(unittest.TestCase):
                 self.assertEqual(len(bark_calls), 2)
                 self.assertIn("novelreader://vocab?id=", bark_calls[0][1]["url"])
                 self.assertIn("&mode=review", bark_calls[1][1]["url"])
+                self.assertEqual(len(pwa_calls), 0)
             finally:
                 srv.shutdown()
                 srv.server_close()

@@ -4844,6 +4844,7 @@ def make_handler(
     push_manager: WebPushManager | None = None,
     vocab_store: vocab_module.VocabStore | None = None,
     bark_notifier: bark_module.BarkNotifier | None = None,
+    enable_pwa_push: bool = False,
 ):
     if push_manager is None:
         default_vapid = DEFAULT_VAPID_PATH
@@ -5145,6 +5146,7 @@ def make_handler(
                         "supported": push_manager.is_supported,
                         "public_key": pub_key,
                         "subscription_count": store.count_push_subscriptions(),
+                        "pwa_push_disabled": not enable_pwa_push,
                         "bark_configured": bark_cfg["configured"],
                         "bark_enabled": bark_cfg["enabled"],
                         "bark_active": bark_cfg["active"],
@@ -5434,12 +5436,12 @@ def make_handler(
                 return
 
             if parsed.path == "/api/push/test":
-                web_ok = push_manager.is_supported
+                web_ok = bool(enable_pwa_push and push_manager.is_supported)
                 bark_ok = bark_notifier.is_active
                 if not web_ok and not bark_ok:
                     self._send_json(
-                        503,
-                        {"ok": False, "error": "Web Push is not installed and Bark is not configured"},
+                        400 if bark_notifier.is_configured else 503,
+                        {"ok": False, "error": "已停止向 PWA 推送，且 Bark 未配置或未启用"},
                     )
                     return
                 title = str(params.get("title") or "小说净读器 · 测试通知")
@@ -5513,13 +5515,13 @@ def make_handler(
                 return
 
             if parsed.path == "/api/vocab/push-now":
-                has_web_push = bool(push_manager.is_supported and store.count_push_subscriptions() > 0)
+                has_web_push = bool(enable_pwa_push and push_manager.is_supported and store.count_push_subscriptions() > 0)
                 has_bark = bool(bark_notifier.is_active)
                 if not has_web_push and not has_bark:
-                    if not push_manager.is_supported and not bark_notifier.is_configured:
-                        self._send_json(503, {"ok": False, "error": "Web Push 未安装且 Bark 未配置"})
+                    if not bark_notifier.is_configured:
+                        self._send_json(503, {"ok": False, "error": "已停用 PWA 推送，请先配置 Bark"})
                     else:
-                        self._send_json(400, {"ok": False, "error": "暂无已订阅设备且未开启 Bark 推送"})
+                        self._send_json(400, {"ok": False, "error": "Bark 推送未开启"})
                     return
                 pair = vocab_store.draw_daily_pair(force=True)
                 res = vocab_module.dispatch_vocab_pair_push(
@@ -5528,6 +5530,7 @@ def make_handler(
                     push_manager,
                     pair,
                     bark_notifier=bark_notifier,
+                    enable_web_push=enable_pwa_push,
                 )
                 res["stats"] = vocab_store.get_stats()
                 self._send_json(200 if res.get("ok") else 400, res)
@@ -5632,6 +5635,7 @@ def create_server(
     vocab_seed_path: str = vocab_module.DEFAULT_VOCAB_SEED_PATH,
     start_scheduler: bool = False,
     bark: bark_module.BarkNotifier | None = None,
+    enable_pwa_push: bool = False,
 ):
     store = BookshelfStore(db_path)
     if push_manager is None:
@@ -5658,6 +5662,7 @@ def create_server(
         push_manager=push_manager,
         vocab_store=vocab_store,
         bark_notifier=bark,
+        enable_pwa_push=enable_pwa_push,
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.daemon_threads = True
@@ -5665,7 +5670,11 @@ def create_server(
     server.push_manager = push_manager
     server.bark_notifier = bark
     scheduler = vocab_module.VocabScheduler(
-        vocab_store, store, push_manager, bark_notifier=bark
+        vocab_store,
+        store,
+        push_manager,
+        bark_notifier=bark,
+        enable_web_push=enable_pwa_push,
     )
     server.vocab_scheduler = scheduler
     if start_scheduler:

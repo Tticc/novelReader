@@ -606,17 +606,18 @@ def dispatch_vocab_pair_push(
     push_manager,
     pair: dict,
     bark_notifier=None,
+    enable_web_push: bool = False,
 ) -> dict:
-    """将新词与复习词作为两条独立通知下发给全部订阅设备（兼容 Web Push 与 Bark）。"""
+    """将新词与复习词作为两条独立通知下发（默认仅走 Bark，不再向 PWA 发 Web Push）。"""
     results = {"new_word": pair.get("new_word"), "review_word": pair.get("review_word"), "push": []}
-    web_supported = bool(push_manager and push_manager.is_supported)
+    web_supported = bool(enable_web_push and push_manager and push_manager.is_supported)
     web_has_subs = bool(
         web_supported and bookshelf_store is not None and bookshelf_store.count_push_subscriptions() > 0
     )
     bark_active = bool(bark_notifier and bark_notifier.is_active)
 
     if not web_supported and not bark_active:
-        return {**results, "ok": False, "error": "Web Push and Bark are not configured"}
+        return {**results, "ok": False, "error": "Bark 推送未配置或已关闭（已禁用 PWA 推送）"}
     if not web_has_subs and not bark_active:
         return {**results, "ok": False, "error": "暂无已订阅设备且未配置 Bark 推送"}
 
@@ -677,11 +678,13 @@ class VocabScheduler:
         push_manager,
         poll_interval: float = 20.0,
         bark_notifier=None,
+        enable_web_push: bool = False,
     ):
         self.vocab_store = vocab_store
         self.bookshelf_store = bookshelf_store
         self.push_manager = push_manager
         self.bark_notifier = bark_notifier
+        self.enable_web_push = bool(enable_web_push)
         self.poll_interval = max(1.0, float(poll_interval))
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -720,7 +723,8 @@ class VocabScheduler:
         if not self.vocab_store.is_schedule_enabled():
             return None
         has_web_push = bool(
-            self.push_manager
+            self.enable_web_push
+            and self.push_manager
             and self.push_manager.is_supported
             and self.bookshelf_store.count_push_subscriptions() > 0
         )
@@ -754,6 +758,7 @@ class VocabScheduler:
                 self.push_manager,
                 pair,
                 bark_notifier=self.bark_notifier,
+                enable_web_push=self.enable_web_push,
             )
 
 

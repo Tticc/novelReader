@@ -569,10 +569,13 @@ def format_new_word_notification(w: dict) -> dict:
             ex += f"\n{w['example_zh']}"
         lines.append(ex)
     body = "\n".join(lines) or w["word"]
+    word_id = w.get("id")
+    bark_url = f"novelreader://vocab?id={word_id}" if word_id else f"novelreader://vocab?seq={seq}"
     return {
         "title": title,
         "body": body,
         "url": f"/vocab?seq={seq}",
+        "bark_url": bark_url,
         "tag": f"vocab-new-{seq}",
     }
 
@@ -580,12 +583,19 @@ def format_new_word_notification(w: dict) -> dict:
 def format_review_word_notification(w: dict) -> dict:
     """构建复习词推送内容（严格只显示单词本身与读音，不剧透中文含义）。"""
     seq = w.get("learn_seq") or 0
+    word_id = w.get("id")
     short_ph = _primary_phonetic(w.get("phonetic") or "")
     fallback_ph = (w.get("phonetic") or "").strip()
+    bark_url = (
+        f"novelreader://vocab?id={word_id}&mode=review"
+        if word_id
+        else f"novelreader://vocab?seq={seq}&mode=review"
+    )
     return {
         "title": w["word"],
         "body": short_ph or fallback_ph or " ",
         "url": f"/vocab?seq={seq}&mode=review",
+        "bark_url": bark_url,
         "tag": f"vocab-rev-{seq}",
     }
 
@@ -595,11 +605,20 @@ def dispatch_vocab_pair_push(
     bookshelf_store,
     push_manager,
     pair: dict,
+    bark_notifier=None,
 ) -> dict:
-    """将新词与复习词作为两条独立通知下发给全部订阅设备。"""
+    """将新词与复习词作为两条独立通知下发给全部订阅设备（兼容 Web Push 与 Bark）。"""
     results = {"new_word": pair.get("new_word"), "review_word": pair.get("review_word"), "push": []}
-    if not push_manager or not push_manager.is_supported:
-        return {**results, "ok": False, "error": "Web Push is not configured"}
+    web_supported = bool(push_manager and push_manager.is_supported)
+    web_has_subs = bool(
+        web_supported and bookshelf_store is not None and bookshelf_store.count_push_subscriptions() > 0
+    )
+    bark_active = bool(bark_notifier and bark_notifier.is_active)
+
+    if not web_supported and not bark_active:
+        return {**results, "ok": False, "error": "Web Push and Bark are not configured"}
+    if not web_has_subs and not bark_active:
+        return {**results, "ok": False, "error": "暂无已订阅设备且未配置 Bark 推送"}
 
     msgs = []
     if pair.get("new_word"):
@@ -614,15 +633,34 @@ def dispatch_vocab_pair_push(
     for idx, (kind, msg) in enumerate(msgs):
         if idx > 0:
             time.sleep(0.25)
-        res = push_manager.send_to_subscriptions(
-            bookshelf_store,
-            title=msg["title"],
-            body=msg["body"],
-            url=msg["url"],
-            tag=msg["tag"],
-        )
-        total_sent += int(res.get("sent") or 0)
-        results["push"].append({"kind": kind, **msg, "result": res})
+        web_res = None
+        if web_has_subs:
+            web_res = push_manager.send_to_subscriptions(
+                bookshelf_store,
+                title=msg["title"],
+                body=msg["body"],
+                url=msg["url"],
+                tag=msg["tag"],
+            )
+            total_sent += int(web_res.get("sent") or 0)
+
+        bark_res = None
+        if bark_active:
+            bark_res = bark_notifier.send(
+                title=msg["title"],
+                body=msg["body"],
+                url=msg.get("bark_url") or "novelreader://vocab",
+                group="四六级单词",
+            )
+            if bark_res.get("ok"):
+                total_sent += 1
+
+        entry = {"kind": kind, **msg}
+        if web_res is not None:
+            entry["result"] = web_res
+        if bark_res is not None:
+            entry["bark_result"] = bark_res
+        results["push"].append(entry)
 
     results["ok"] = total_sent > 0
     results["sent_notifications"] = len(msgs)
@@ -638,10 +676,12 @@ class VocabScheduler:
         bookshelf_store,
         push_manager,
         poll_interval: float = 20.0,
+        bark_notifier=None,
     ):
         self.vocab_store = vocab_store
         self.bookshelf_store = bookshelf_store
         self.push_manager = push_manager
+        self.bark_notifier = bark_notifier
         self.poll_interval = max(1.0, float(poll_interval))
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -679,9 +719,13 @@ class VocabScheduler:
 
         if not self.vocab_store.is_schedule_enabled():
             return None
-        if not self.push_manager or not self.push_manager.is_supported:
-            return None
-        if self.bookshelf_store.count_push_subscriptions() <= 0:
+        has_web_push = bool(
+            self.push_manager
+            and self.push_manager.is_supported
+            and self.bookshelf_store.count_push_subscriptions() > 0
+        )
+        has_bark = bool(self.bark_notifier and self.bark_notifier.is_active)
+        if not has_web_push and not has_bark:
             return None
 
         date_str = now_dt.strftime("%Y-%m-%d")
@@ -705,7 +749,11 @@ class VocabScheduler:
             if pair.get("already_sent"):
                 return None
             return dispatch_vocab_pair_push(
-                self.vocab_store, self.bookshelf_store, self.push_manager, pair
+                self.vocab_store,
+                self.bookshelf_store,
+                self.push_manager,
+                pair,
+                bark_notifier=self.bark_notifier,
             )
 
 

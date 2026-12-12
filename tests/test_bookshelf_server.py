@@ -1131,6 +1131,131 @@ class BookshelfServerTest(unittest.TestCase):
                 v_store.close()
                 b_store.close()
 
+    def test_bark_notifier_config_generic_notify_and_vocab_scheduler_without_webpush(self):
+        import datetime as dt
+        import bark_notifier as bn
+        import vocab_module as vm
+
+        bark_calls = []
+
+        def fake_bark_sender(endpoint, payload, timeout):
+            bark_calls.append((endpoint, payload))
+            return {"code": 200, "message": "success"}
+
+        with tempfile.TemporaryDirectory() as bdir:
+            db_p = os.path.join(bdir, "b.db")
+            v_db = os.path.join(bdir, "v.db")
+            bark = bn.BarkNotifier(sender=fake_bark_sender)
+            # 模拟未安装 Web Push 且无浏览器订阅的环境
+            no_webpush_mgr = bs.WebPushManager(vapid_path="", sender=None)
+            srv, st = bs.create_server(
+                "127.0.0.1",
+                0,
+                db_p,
+                self.script_path,
+                push_manager=no_webpush_mgr,
+                vocab_db_path=v_db,
+                vocab_seed_path="",
+                bark=bark,
+            )
+            srv.vocab_store.seed_items(
+                [
+                    {
+                        "word": "resilient",
+                        "level": "CET6",
+                        "phonetic": "/rɪˈzɪliənt/",
+                        "summary": "adj. 有弹性的；能迅速恢复的",
+                        "example_en": "She is resilient.",
+                        "example_zh": "她很坚韧。",
+                    },
+                    {
+                        "word": "allocate",
+                        "level": "CET4",
+                        "phonetic": "/ˈæləkeɪt/",
+                        "summary": "vt. 分配；拨出",
+                        "example_en": "Allocate time wisely.",
+                        "example_zh": "明智地分配时间。",
+                    },
+                ]
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def u(path):
+                    return f"http://127.0.0.1:{port}{path}"
+
+                # 1. 兼容传入完整 Bark URL 提取 key，持久化至 app_settings
+                req_cfg = urllib.request.Request(
+                    u("/api/bark/config"),
+                    data=json.dumps(
+                        {
+                            "bark_key": "https://api.day.app/TestBarkKey123456/title/body?group=test",
+                            "default_group": "小说净读",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_cfg) as resp:
+                    cfg_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(cfg_res["ok"])
+                    self.assertTrue(cfg_res["active"])
+                    self.assertEqual(cfg_res["bark_server"], "https://api.day.app")
+                    self.assertEqual(cfg_res["bark_key_masked"], "Test****3456")
+
+                # 2. 验证通用 VPS 通知接口 /api/notify/bark 支持传 url=novelreader://...
+                req_notify = urllib.request.Request(
+                    u("/api/notify/bark"),
+                    data=json.dumps(
+                        {
+                            "title": "抓源完成",
+                            "body": "新章节已写入书架",
+                            "url": "novelreader://bookshelf",
+                            "ttl": 600,
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_notify) as resp:
+                    n_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(n_res["ok"])
+                self.assertEqual(len(bark_calls), 1)
+                self.assertEqual(bark_calls[0][0], "https://api.day.app/TestBarkKey123456")
+                self.assertEqual(bark_calls[0][1]["url"], "novelreader://bookshelf")
+                self.assertEqual(bark_calls[0][1]["ttl"], 600)
+
+                # 3. 零 Web Push 订阅下验证 /api/vocab/push-now 正常通过 Bark 推送并携带 novelreader://vocab?id=...
+                bark_calls.clear()
+                req_push_now = urllib.request.Request(
+                    u("/api/vocab/push-now"),
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_push_now) as resp:
+                    p_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(p_res["ok"])
+                    new_id = p_res["new_word"]["id"]
+                self.assertEqual(len(bark_calls), 1)
+                self.assertEqual(bark_calls[0][1]["url"], f"novelreader://vocab?id={new_id}")
+
+                # 4. 零 Web Push 订阅下验证定时调度器晚 18:00 触发（新词 + 复习词两条 Bark 推送）
+                bark_calls.clear()
+                t_eve = dt.datetime(2026, 12, 12, 18, 2, tzinfo=vm.SHANGHAI_TZ)
+                sched_res = srv.vocab_scheduler.check_and_run_once(t_eve)
+                self.assertIsNotNone(sched_res)
+                self.assertTrue(sched_res["ok"])
+                self.assertEqual(len(bark_calls), 2)
+                self.assertIn("novelreader://vocab?id=", bark_calls[0][1]["url"])
+                self.assertIn("&mode=review", bark_calls[1][1]["url"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                srv.vocab_store.close()
+                st.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 import vocab_module  # noqa: E402
+import bark_notifier as bark_module  # noqa: E402
 
 DEFAULT_HOST = os.environ.get("NCR_HOST", "100.73.31.5")
 DEFAULT_PORT = int(os.environ.get("NCR_PORT", "8090"))
@@ -194,6 +195,10 @@ class BookshelfStore:
                     user_agent TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    k TEXT PRIMARY KEY,
+                    v TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_books_updated
                     ON books(pinned DESC, updated_at DESC);
@@ -903,6 +908,31 @@ class BookshelfStore:
                 "SELECT COUNT(*) AS c FROM push_subscriptions"
             ).fetchone()
             return int(row["c"]) if row else 0
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        clean_key = (key or "").strip()
+        if not clean_key:
+            return default
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT v FROM app_settings WHERE k = ?",
+                (clean_key,),
+            ).fetchone()
+            return str(row["v"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        clean_key = (key or "").strip()
+        if not clean_key:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (k, v) VALUES (?, ?)
+                ON CONFLICT(k) DO UPDATE SET v = excluded.v
+                """,
+                (clean_key, "" if value is None else str(value)),
+            )
+            self._conn.commit()
 
     def close(self):
         with self._lock:
@@ -4813,6 +4843,7 @@ def make_handler(
     script_path: str,
     push_manager: WebPushManager | None = None,
     vocab_store: vocab_module.VocabStore | None = None,
+    bark_notifier: bark_module.BarkNotifier | None = None,
 ):
     if push_manager is None:
         default_vapid = DEFAULT_VAPID_PATH
@@ -4829,6 +4860,8 @@ def make_handler(
         else:
             vdb = ":memory:"
         vocab_store = vocab_module.VocabStore(vdb)
+    if bark_notifier is None:
+        bark_notifier = bark_module.BarkNotifier(store=store)
 
     class BookshelfHandler(BaseHTTPRequestHandler):
         timeout = 15
@@ -5104,6 +5137,7 @@ def make_handler(
                         pub_key = push_manager.get_public_key()
                     except Exception:
                         pub_key = ""
+                bark_cfg = bark_notifier.get_public_config()
                 self._send_json(
                     200,
                     {
@@ -5111,7 +5145,20 @@ def make_handler(
                         "supported": push_manager.is_supported,
                         "public_key": pub_key,
                         "subscription_count": store.count_push_subscriptions(),
+                        "bark_configured": bark_cfg["configured"],
+                        "bark_enabled": bark_cfg["enabled"],
+                        "bark_active": bark_cfg["active"],
+                        "bark_server": bark_cfg["bark_server"],
+                        "bark_key_masked": bark_cfg["bark_key_masked"],
                     },
+                    head_only=head_only,
+                )
+                return
+
+            if parsed.path == "/api/bark/config":
+                self._send_json(
+                    200,
+                    {"ok": True, **bark_notifier.get_public_config()},
                     head_only=head_only,
                 )
                 return
@@ -5334,26 +5381,92 @@ def make_handler(
                 )
                 return
 
-            if parsed.path == "/api/push/test":
-                if not push_manager.is_supported:
-                    self._send_json(
-                        503,
-                        {"ok": False, "error": "pywebpush is not installed on server"},
-                    )
-                    return
-                title = str(params.get("title") or "小说净读器 · 测试通知")
-                body = str(params.get("body") or "Web Push 通道已打通，iPhone PWA 可正常接收通知！")
-                target_url = str(params.get("url") or "/")
-                endpoint = str(params.get("endpoint") or "")
-                res = push_manager.send_to_subscriptions(
-                    store,
+            if parsed.path == "/api/bark/config":
+                bark_server = params.get("bark_server")
+                bark_key = params.get("bark_key")
+                default_group = params.get("default_group") or params.get("group")
+                clear_key = params.get("clear_key") in (True, 1, "1", "true", "True")
+                if clear_key:
+                    bark_key = ""
+                elif bark_key is not None and str(bark_key).strip() == "":
+                    bark_key = None
+                enabled_raw = params.get("enabled")
+                enabled_val = None
+                if enabled_raw is not None:
+                    enabled_val = enabled_raw in (True, 1, "1", "true", "True")
+                cfg = bark_notifier.save_config(
+                    bark_server=str(bark_server) if bark_server is not None else None,
+                    bark_key=str(bark_key) if bark_key is not None else None,
+                    enabled=enabled_val,
+                    default_group=str(default_group) if default_group is not None else None,
+                )
+                self._send_json(200, {"ok": True, **cfg})
+                return
+
+            if parsed.path in ("/api/bark/test", "/api/notify/bark"):
+                is_test = parsed.path == "/api/bark/test"
+                title = str(params.get("title") or ("小说净读 · Bark 推送已打通" if is_test else ""))
+                body = str(
+                    params.get("body")
+                    or ("点击此通知可直接跳回「小说净读」App" if is_test else "")
+                )
+                target_url = str(params.get("url") or ("novelreader://bookshelf" if is_test else ""))
+                group = str(params.get("group") or "")
+                icon = str(params.get("icon") or "")
+                sound = str(params.get("sound") or "")
+                level = str(params.get("level") or "")
+                ttl_raw = params.get("ttl")
+                try:
+                    ttl_val = int(ttl_raw) if ttl_raw not in (None, "") else None
+                except (TypeError, ValueError):
+                    ttl_val = None
+                res = bark_notifier.send(
                     title=title,
                     body=body,
                     url=target_url,
-                    tag="ncr-test",
-                    endpoint=endpoint,
+                    group=group,
+                    icon=icon,
+                    sound=sound,
+                    level=level,
+                    ttl=ttl_val,
                 )
-                status = 200 if res.get("total", 0) > 0 else 400
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if parsed.path == "/api/push/test":
+                web_ok = push_manager.is_supported
+                bark_ok = bark_notifier.is_active
+                if not web_ok and not bark_ok:
+                    self._send_json(
+                        503,
+                        {"ok": False, "error": "Web Push is not installed and Bark is not configured"},
+                    )
+                    return
+                title = str(params.get("title") or "小说净读器 · 测试通知")
+                body = str(params.get("body") or "通知通道已打通，点击可直达小说净读！")
+                target_url = str(params.get("url") or "/")
+                endpoint = str(params.get("endpoint") or "")
+                res = (
+                    push_manager.send_to_subscriptions(
+                        store,
+                        title=title,
+                        body=body,
+                        url=target_url,
+                        tag="ncr-test",
+                        endpoint=endpoint,
+                    )
+                    if web_ok
+                    else {"ok": False, "total": 0, "sent": 0, "failed": 0, "removed": 0}
+                )
+                if bark_ok:
+                    bark_url = str(params.get("bark_url") or "")
+                    if not bark_url:
+                        bark_url = target_url if target_url.startswith("novelreader://") else "novelreader://bookshelf"
+                    bark_res = bark_notifier.send(title=title, body=body, url=bark_url)
+                    res["bark"] = bark_res
+                    if bark_res.get("ok"):
+                        res["ok"] = True
+                status = 200 if (res.get("total", 0) > 0 or res.get("ok")) else 400
                 self._send_json(status, res)
                 return
 
@@ -5400,15 +5513,21 @@ def make_handler(
                 return
 
             if parsed.path == "/api/vocab/push-now":
-                if not push_manager.is_supported:
-                    self._send_json(503, {"ok": False, "error": "pywebpush is not installed"})
-                    return
-                if store.count_push_subscriptions() <= 0:
-                    self._send_json(400, {"ok": False, "error": "暂无已订阅设备，请先在书架页开启推送"})
+                has_web_push = bool(push_manager.is_supported and store.count_push_subscriptions() > 0)
+                has_bark = bool(bark_notifier.is_active)
+                if not has_web_push and not has_bark:
+                    if not push_manager.is_supported and not bark_notifier.is_configured:
+                        self._send_json(503, {"ok": False, "error": "Web Push 未安装且 Bark 未配置"})
+                    else:
+                        self._send_json(400, {"ok": False, "error": "暂无已订阅设备且未开启 Bark 推送"})
                     return
                 pair = vocab_store.draw_daily_pair(force=True)
                 res = vocab_module.dispatch_vocab_pair_push(
-                    vocab_store, store, push_manager, pair
+                    vocab_store,
+                    store,
+                    push_manager,
+                    pair,
+                    bark_notifier=bark_notifier,
                 )
                 res["stats"] = vocab_store.get_stats()
                 self._send_json(200 if res.get("ok") else 400, res)
@@ -5512,6 +5631,7 @@ def create_server(
     vocab_db_path: str = "",
     vocab_seed_path: str = vocab_module.DEFAULT_VOCAB_SEED_PATH,
     start_scheduler: bool = False,
+    bark: bark_module.BarkNotifier | None = None,
 ):
     store = BookshelfStore(db_path)
     if push_manager is None:
@@ -5521,6 +5641,8 @@ def create_server(
                 os.path.dirname(os.path.abspath(db_path)), "vapid.json"
             )
         push_manager = WebPushManager(default_vapid)
+    if bark is None:
+        bark = bark_module.BarkNotifier(store=store)
 
     vdb = (vocab_db_path or "").strip()
     if not vdb:
@@ -5531,13 +5653,20 @@ def create_server(
     vocab_store = vocab_module.VocabStore(vdb, seed_path=vocab_seed_path)
 
     handler_cls = make_handler(
-        store, script_path, push_manager=push_manager, vocab_store=vocab_store
+        store,
+        script_path,
+        push_manager=push_manager,
+        vocab_store=vocab_store,
+        bark_notifier=bark,
     )
     server = ThreadingHTTPServer((host, port), handler_cls)
     server.daemon_threads = True
     server.vocab_store = vocab_store
     server.push_manager = push_manager
-    scheduler = vocab_module.VocabScheduler(vocab_store, store, push_manager)
+    server.bark_notifier = bark
+    scheduler = vocab_module.VocabScheduler(
+        vocab_store, store, push_manager, bark_notifier=bark
+    )
     server.vocab_scheduler = scheduler
     if start_scheduler:
         scheduler.start()
